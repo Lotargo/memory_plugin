@@ -1,8 +1,8 @@
 # @lotargo/memory_plugin
 
-**Local-first long-term memory, hybrid RAG, and agent personalization for AI coding agents.**
+![Memory for agents. In your hands.](https://raw.githubusercontent.com/Lotargo/memory_plugin/main/assets/memory-banner.webp)
 
-**PostgreSQL preview:** This is the opt-in `2.0.0-beta.1` line. The unqualified npm install still selects the stable SQLite release. Existing SQLite profiles should follow the [migration guide](https://github.com/Lotargo/memory_plugin/blob/v2.0.0-beta.1/docs/POSTGRES_PREVIEW.md) before switching clients.
+**Local-first long-term memory, hybrid RAG, and agent personalization for AI coding agents.**
 
 [![npm version](https://img.shields.io/npm/v/@lotargo/memory_plugin)](https://www.npmjs.com/package/@lotargo/memory_plugin)
 [![npm downloads](https://img.shields.io/npm/dt/@lotargo/memory_plugin)](https://www.npmjs.com/package/@lotargo/memory_plugin)
@@ -35,41 +35,49 @@ CPU execution is the stable default. WebGPU is experimental.
 
 ### Install
 
-Choose the client you want to configure. For Codex:
+**Stable · SQLite (`latest`)**
 
 ```bash
-npx -y @lotargo/memory_plugin@2.0.0-beta.1 setup --codex
+npx -y @lotargo/memory_plugin setup --codex
 ```
 
-Other client flags: `--opencode`, `--claude`, `--gemini`, `--antigravity`.
+**PostgreSQL preview · `2.0.0-beta.1` (`next`)**
+
+```bash
+npx -y @lotargo/memory_plugin@next setup --codex
+```
+
+For an existing SQLite profile, follow the [migration guide](https://github.com/Lotargo/memory_plugin/blob/v2.0.0-beta.1/docs/POSTGRES_PREVIEW.md#upgrade-a-sqlite-profile) before switching clients. See the [PostgreSQL preview release](https://github.com/Lotargo/memory_plugin/releases/tag/v2.0.0-beta.1) for the tested platforms and runtime details.
+
+Use `--opencode`, `--claude`, `--gemini` or `--antigravity` to configure another client. Keep the same npm channel for setup, diagnostics and the web panel.
 
 Setup installs the selected integration and bundled skill, and adds managed memory instructions where supported. Existing unrelated configuration is preserved.
 
 <details>
 <summary>Configure all five client integrations</summary>
 
-To set up OpenCode, Codex, Claude Code, Gemini CLI and Antigravity together, omit the client flag:
+To set up OpenCode, Codex, Claude Code, Gemini CLI and Antigravity together, omit the client flag. For the preview, run
 
 ```bash
-npx -y @lotargo/memory_plugin@2.0.0-beta.1 setup
+npx -y @lotargo/memory_plugin@next setup
 ```
 
 </details>
 
-Restart the configured client or open a new session to load the integration. For Codex, check the connection with:
+Restart the configured client or open a new session to load the integration. To check a Codex preview integration, run
 
 ```bash
-npx -y @lotargo/memory_plugin@2.0.0-beta.1 doctor --codex
+npx -y @lotargo/memory_plugin@next doctor --codex
 ```
 
 See [installation and client integration](https://github.com/Lotargo/memory_plugin/blob/main/docs/INSTALLATION.md) for marketplace installation, client configuration locations, headless setup and removal.
 
 ## Local Web UI
 
-Open the shared local panel:
+Open the shared local panel using the installed channel. For the preview, run
 
 ```bash
-npx -y @lotargo/memory_plugin@2.0.0-beta.1 web
+npx -y @lotargo/memory_plugin@next web
 ```
 
 Browse and edit Notebook records, active instructions, history, project scopes and knowledge sources. The panel also provides source links and graphs, settings, model controls, and reviewed backup and maintenance actions.
@@ -116,7 +124,7 @@ See [memory architecture](https://github.com/Lotargo/memory_plugin/blob/main/doc
 
 ## Storage, Privacy, and Security
 
-Working memory stays local: Markdown Notebook files, PostgreSQL indexes with pgvector, and archived source text. Setup downloads and verifies its platform's portable PostgreSQL. The plugin starts a private loopback instance when it needs the database. Optional `cloud-snapshots` mode stores full ZIP checkpoints in Turso; it does not perform live synchronization. Snapshot upload is manual by default and can be scheduled explicitly.
+Working memory stays local in Markdown Notebook files, a search index and archived source text. Stable releases use SQLite. Preview setup downloads and verifies portable PostgreSQL with pgvector, then Memory starts a private loopback instance when it needs the database. Optional `cloud-snapshots` mode stores full ZIP checkpoints in Turso. Snapshot upload is manual by default and can be scheduled explicitly.
 
 - Agent scope `all` means **global + current project**, keeping unrelated project memory isolated.
 - No telemetry or analytics are sent.
@@ -134,6 +142,7 @@ The [documentation index](https://github.com/Lotargo/memory_plugin/blob/main/doc
 | Guide | What you will find |
 | :--- | :--- |
 | [Installation and clients](https://github.com/Lotargo/memory_plugin/blob/main/docs/INSTALLATION.md) | Setup flags, verification, headless setup, uninstall and recovery |
+| [PostgreSQL preview](https://github.com/Lotargo/memory_plugin/blob/v2.0.0-beta.1/docs/POSTGRES_PREVIEW.md) | Managed database setup, supported platforms and SQLite migration |
 | [Memory architecture](https://github.com/Lotargo/memory_plugin/blob/main/docs/MEMORY_ARCHITECTURE.md) | Facts, Notes, sources, Git scopes, hybrid retrieval and graph |
 | [Personalization](https://github.com/Lotargo/memory_plugin/blob/main/docs/PERSONALIZATION.md) | Directives, native persona, client prompts and migrations |
 | [Web UI](https://github.com/Lotargo/memory_plugin/blob/main/docs/WEB_UI.md) | Notebook/projects, knowledge editing, graphs, models and panel lifecycle |
