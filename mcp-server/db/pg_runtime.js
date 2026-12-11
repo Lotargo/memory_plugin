@@ -278,7 +278,7 @@ export function inspectOwnedPostmaster(pid, expectedDataDir, expectedStartEpochS
       };
     }
 
-    const comm = execFileSync("ps", ["-p", String(pid), "-o", "comm="], {
+    const comm = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "comm="], {
       encoding: "utf8",
       windowsHide: true,
       timeout: 5000,
@@ -317,7 +317,8 @@ export function inspectOwnedPostmaster(pid, expectedDataDir, expectedStartEpochS
       }
     } catch {}
     if (!argvOrArgs) {
-      const argsOut = execFileSync("ps", ["-p", String(pid), "-o", "args="], {
+      // BSD ps can truncate long profile paths unless explicitly run wide.
+      const argsOut = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "args="], {
         encoding: "utf8",
         windowsHide: true,
         timeout: 5000,

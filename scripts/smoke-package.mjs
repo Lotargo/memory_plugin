@@ -5,7 +5,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -15,7 +15,10 @@ const tarball = process.argv[2];
 const verifying = tarball === '--verify';
 if (!verifying) assert.ok(tarball?.endsWith('.tgz'), 'Usage: npm run smoke:package -- /path/package.tgz [--runtime-archive /path/runtime]');
 assert.ok(process.env.npm_execpath, 'Run through npm run smoke:package.');
-const root = verifying ? resolve(process.argv[3]) : await mkdtemp(join(tmpdir(), 'memory release smoke-'));
+// On macOS TMPDIR can start with /var, but Node resolves imported modules via /private/var.
+const tempRoot = await realpath(tmpdir());
+const root = verifying ? await realpath(resolve(process.argv[3])) : await mkdtemp(join(tempRoot, 'memory release smoke-'));
+assert.ok(root.startsWith(tempRoot + sep), 'The release test must use a disposable temporary directory');
 const pkgRoot = join(root, 'node_modules', '@lotargo', 'memory_plugin');
 const archiveArg = !verifying && process.argv[3] === '--runtime-archive' ? process.argv[4] : null;
 if (!verifying && process.argv.length > 3) assert.ok(archiveArg && process.argv.length === 5, 'Expected one --runtime-archive path');
@@ -213,7 +216,6 @@ try {
       await stopPgRuntime({ memoryDir: env.MEMORY_DIR, ...(env.MEMORY_PG_BIN_DIR ? { binDir: env.MEMORY_PG_BIN_DIR } : {}) });
     });
   }
-  assert.ok(resolve(root).startsWith(resolve(tmpdir()) + sep));
   if (!verifying) {
     const bootScript = join(pkgRoot, 'mcp-server/boot.js');
     if (existsSync(bootScript)) {
