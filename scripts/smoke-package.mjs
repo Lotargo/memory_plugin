@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createReadStream, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -87,7 +88,8 @@ try {
   } else {
   const { createDocxFixture } = await import('../tests/fixtures/docx_fixture.js');
   const { normalizeContent } = await import(pathToFileURL(join(pkgRoot, 'mcp-server/ingest/normalizer.js')).href);
-  const docx = await normalizeContent({ content: await createDocxFixture(), type: 'file', path: 'synthetic.docx' });
+  const consumerRequire = createRequire(join(pkgRoot, 'package.json'));
+  const docx = await normalizeContent({ content: await createDocxFixture(consumerRequire('jszip')), type: 'file', path: 'synthetic.docx' });
   for (const text of ['# Release decision', 'Пример DOCX: SKU-123', 'Metric', 'Samples', '42']) assert.ok(docx.markdown.includes(text), `installed DOCX: ${text}`);
   console.log('PASS installed DOCX runtime: real OOXML heading, Unicode, identifiers and table text.');
   const imported = path => import(pathToFileURL(join(root, 'node_modules', path)).href);
@@ -154,7 +156,6 @@ try {
     assert.equal(String(i18n.t('m1')), label);
   }
   if (process.env.MEMORY_BROWSER_DEPS) {
-    const { createRequire } = await import('node:module');
     const require = createRequire(join(resolve(process.env.MEMORY_BROWSER_DEPS), 'package.json'));
     const { chromium } = require('playwright');
     browser = await chromium.launch({headless:true, env:{...process.env,...JSON.parse(browserProfileEnv)},

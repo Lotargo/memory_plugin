@@ -1,6 +1,5 @@
-import JSZip from 'jszip';
-
-export async function createDocxFixture() {
+export async function createDocxFixture(JSZip = null) {
+JSZip ??= (await import('jszip')).default;
 // Real OOXML fixture, including headings, Cyrillic, lists, formatting and a table.
 const zip = new JSZip();
 zip.file('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');

@@ -48,7 +48,7 @@ make -s -C "$WORK/pgvector" PG_CONFIG="$PREFIX/bin/pg_config" OPTFLAGS="" instal
 for cmd in postgres initdb pg_ctl pg_isready; do
   cp -p "$PREFIX/bin/$cmd" "$RUNTIME/bin/"
 done
-for module in plpgsql pg_trgm ltree vector; do
+for module in dict_snowball plpgsql pg_trgm ltree vector; do
   # PostgreSQL extension modules may use .so even on macOS.
   if [[ -f "$PREFIX/lib/$module.so" ]]; then
     cp -p "$PREFIX/lib/$module.so" "$RUNTIME/lib/"
@@ -99,6 +99,9 @@ mv "$PREFIX" "$WORK/install-not-on-runtime-path"
 "$RUNTIME/bin/initdb" --version
 "$RUNTIME/bin/pg_ctl" --version
 "$RUNTIME/bin/pg_isready" --version
+# initdb dynamically loads dict_snowball and other files not covered by ldd/otool.
+"$RUNTIME/bin/initdb" -D "$WORK/bootstrap-probe" --no-sync --auth=trust \
+  --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8
 
 cd "$ROOT"
 node --input-type=module - "$RUNTIME" "$PLATFORM" <<'NODE'

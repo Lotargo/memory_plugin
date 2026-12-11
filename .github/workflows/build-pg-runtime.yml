@@ -64,13 +64,19 @@ jobs:
         env:
           EXPECTED_PLATFORM: ${{ matrix.platform }}
         run: node -e "require('node:assert/strict').equal(process.platform + '-' + process.arch, process.env.EXPECTED_PLATFORM)"
+      - name: Reuse matching native archives for test-only changes
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: dist/runtime
+          key: pg-preview-${{ matrix.platform }}-${{ matrix.runner }}-${{ hashFiles('scripts/build-pg-runtime-local.mjs', 'scripts/build-pg-runtime-posix.sh', 'mcp-server/db/pg_versions.js') }}
       - name: Install Linux build tools
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.runtime-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential bison flex patchelf
       - name: Build Windows runtime
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.runtime-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           node scripts/build-pg-runtime-local.mjs `
@@ -78,7 +84,7 @@ jobs:
             --cache "$env:RUNNER_TEMP/pg-cache" `
             --archive "dist/runtime/pg-runtime-win32-x64.zip"
       - name: Build relocatable POSIX runtime
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && steps.runtime-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash scripts/build-pg-runtime-posix.sh dist/runtime
       - uses: actions/upload-artifact@v4
