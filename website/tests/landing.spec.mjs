@@ -11,7 +11,7 @@ test('landing page renders the complete product story', async ({ page }) => {
 });
 
 test('desktop and mobile have no horizontal overflow', async ({ page }) => {
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 960, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 720 }]) {
     await page.setViewportSize(viewport);
     await page.goto('/memory_plugin/');
     expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
@@ -21,9 +21,10 @@ test('desktop and mobile have no horizontal overflow', async ({ page }) => {
 test('primary navigation reaches page sections', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/memory_plugin/');
-  await page.getByRole('link', { name: 'Architecture' }).click();
+  const nav = page.getByRole('navigation', { name: 'Primary navigation' });
+  await nav.getByRole('link', { name: 'Architecture' }).click();
   await expect(page.locator('#architecture')).toBeInViewport();
-  await page.getByRole('link', { name: 'Clients' }).click();
+  await nav.getByRole('link', { name: 'Clients' }).click();
   await expect(page.locator('#clients')).toBeInViewport();
 });
 
@@ -34,12 +35,20 @@ test('mobile explore CTA reaches features', async ({ page }) => {
   await expect(page.locator('#features')).toBeInViewport();
 });
 
-test('Quick Start separates all-client lifecycle commands from individual client setup', async ({ page }) => {
+test('Quick Start offers the stable and PostgreSQL preview npm channels', async ({ page }) => {
   await page.goto('/memory_plugin/');
   const copyButtons = page.locator('.hero-terminal [data-copy]');
-  await expect(copyButtons).toHaveCount(9);
+  await expect(copyButtons).toHaveCount(11);
   await expect(page.locator('#install [data-copy]')).toHaveCount(0);
   await expect(page.locator('[data-copy="npx -y @lotargo/memory_plugin setup"]')).toBeVisible();
+  await expect(page.getByText('POSTGRESQL PREVIEW / npm next')).toBeVisible();
+  await expect(page.getByText('STABLE SQLITE / npm latest')).toBeVisible();
+  for (const command of ['npx -y @lotargo/memory_plugin@next setup', 'npx -y @lotargo/memory_plugin@next setup --codex']) {
+    const row = page.locator('.quickstart-command').filter({ has: page.locator(`[data-copy="${command}"]`) });
+    await expect(row.locator('code')).toHaveText(command);
+    await expect(row.getByRole('button')).toBeVisible();
+  }
+  await expect(page.getByRole('link', { name: /Migrate an existing SQLite profile/i })).toHaveAttribute('href', /POSTGRES_PREVIEW\.md#upgrade-a-sqlite-profile$/);
   await expect(page.locator('[data-copy="npx -y @lotargo/memory_plugin uninstall"]')).toBeVisible();
   await expect(page.locator('[data-copy="npx -y @lotargo/memory_plugin uninstall --purge --yes"]')).toBeVisible();
   await expect(page.getByText('INDIVIDUAL CLIENTS')).toBeVisible();

@@ -5,6 +5,10 @@ import MemoryMatrix from '../components/MemoryMatrix.astro';
 import BrandMark from '../components/BrandMark.astro';
 import BrandIcon from '../components/BrandIcon.astro';
 import CopyIcon from '../components/CopyIcon.astro';
+
+const previewInstall = 'npx -y @lotargo/memory_plugin@next setup';
+const previewCodex = `${previewInstall} --codex`;
+const previewGuide = 'https://github.com/Lotargo/memory_plugin/blob/v2.0.0-beta.1/docs/POSTGRES_PREVIEW.md';
 ---
 <BaseLayout>
 <main id="top">
@@ -18,9 +22,14 @@ import CopyIcon from '../components/CopyIcon.astro';
         <p class="hero-lead">Persistent memory, hybrid RAG, and personalization for AI coding agents.</p>
         <div class="client-line"><span>OpenCode</span><span>Codex</span><span>Claude Code</span><span>Gemini CLI</span><span>Antigravity</span><span>MCP</span></div>
       </div>
-      <aside class="hero-terminal" aria-label="Quick start setup and uninstall commands">
+      <aside id="quick-start" class="hero-terminal" aria-label="Quick start setup and uninstall commands">
         <div class="terminal-top"><span>QUICK START</span><span class="terminal-status">LOCAL</span></div>
         <div class="quickstart-list">
+          <div class="quickstart-group-label">POSTGRESQL PREVIEW / npm next</div>
+          <p class="quickstart-note">Setup downloads the local PostgreSQL runtime with pgvector. <a href={`${previewGuide}#upgrade-a-sqlite-profile`}>Migrate an existing SQLite profile</a>.</p>
+          <div class="quickstart-command command-primary command-global"><span class="quickstart-label">PREVIEW / ALL CLIENTS</span><code>{previewInstall}</code><button class="icon-copy-button" type="button" data-copy={previewInstall} aria-label="Copy PostgreSQL preview setup for all clients"><CopyIcon /></button></div>
+          <div class="quickstart-command"><span class="quickstart-label">PREVIEW / CODEX</span><code>{previewCodex}</code><button class="icon-copy-button" type="button" data-copy={previewCodex} aria-label="Copy PostgreSQL preview setup for Codex"><CopyIcon /></button></div>
+          <div class="quickstart-group-label">STABLE SQLITE / npm latest</div>
           <div class="quickstart-command command-primary command-global"><span class="quickstart-label">ALL CLIENTS / INSTALL</span><code>npx -y @lotargo/memory_plugin setup</code><button class="icon-copy-button" type="button" data-copy="npx -y @lotargo/memory_plugin setup" aria-label="Copy all-clients install command"><CopyIcon /></button></div>
           <div class="quickstart-command command-global"><span class="quickstart-label">ALL CLIENTS / UNINSTALL</span><code>npx -y @lotargo/memory_plugin uninstall</code><button class="icon-copy-button" type="button" data-copy="npx -y @lotargo/memory_plugin uninstall" aria-label="Copy all-clients uninstall command that keeps local data"><CopyIcon /></button></div>
           <div class="quickstart-command command-global"><span class="quickstart-label">ALL CLIENTS / DELETE DATA</span><code>npx -y @lotargo/memory_plugin uninstall --purge --yes</code><button class="icon-copy-button" type="button" data-copy="npx -y @lotargo/memory_plugin uninstall --purge --yes" aria-label="Copy all-clients uninstall and delete local data command"><CopyIcon /></button></div>
@@ -39,29 +48,26 @@ import CopyIcon from '../components/CopyIcon.astro';
   </section>
 
   <section class="statement shell">
-    <p class="section-index">01 / WHY</p>
+    <p class="section-index">WHY</p>
     <h2>AI agents are temporary.<br /><span>Your context shouldn't be.</span></h2>
     <p>Preferences, decisions, research, and project knowledge survive beyond a single session.</p>
   </section>
 
   <section id="features" class="memory-types shell">
     <header class="section-heading">
-      <p class="section-index">02 / MEMORY LAYERS</p>
+      <p class="section-index">MEMORY LAYERS</p>
       <h2>Store the right thing<br />in the right place.</h2>
     </header>
     <div class="layer-grid">
       <article class="layer-card layer-hot">
-        <span class="layer-number">01</span>
         <div><p class="eyebrow">HOT MEMORY</p><h3>Remember.</h3><p>Facts, preferences, constraints, conventions, and concise project context.</p></div>
         <code>remember()</code>
       </article>
       <article class="layer-card layer-cold">
-        <span class="layer-number">02</span>
-        <div><p class="eyebrow">COLD KNOWLEDGE</p><h3>Retrieve.</h3><p>Research, documents, investigations, and detailed decisions — only when needed.</p></div>
+        <div><p class="eyebrow">COLD KNOWLEDGE</p><h3>Retrieve.</h3><p>Retrieve research, documents, investigations and detailed decisions on demand.</p></div>
         <code>remember_note()</code>
       </article>
       <article class="layer-card layer-persona">
-        <span class="layer-number">03</span>
         <div><p class="eyebrow">PERSONA</p><h3>Personalize.</h3><p>Behavior, tone, directives, and working conventions shared across agents.</p></div>
         <code>kind: "directive"</code>
       </article>
@@ -70,7 +76,7 @@ import CopyIcon from '../components/CopyIcon.astro';
 
   <section id="architecture" class="architecture shell">
     <header class="section-heading borderless-heading">
-      <p class="section-index">03 / CONTEXT ARCHITECTURE</p>
+      <p class="section-index">CONTEXT ARCHITECTURE</p>
       <h2>Remember what matters.<br /><span>Retrieve the rest.</span></h2>
     </header>
     <div class="temperature-grid">
@@ -92,42 +98,42 @@ import CopyIcon from '../components/CopyIcon.astro';
 
   <section class="retrieval shell">
     <header class="section-heading borderless-heading">
-      <p class="section-index">04 / RETRIEVAL</p>
+      <p class="section-index">RETRIEVAL</p>
       <h2>Find the memory.<br /><span>Not just the words.</span></h2>
     </header>
     <div class="search-stage">
       <div class="search-top"><span>QUERY KNOWLEDGE BASE</span><span>HYBRID / LOCAL</span></div>
       <div class="search-query"><span>⌕</span><strong>authentication token investigation</strong><kbd>↵</kbd></div>
       <div class="search-results">
-        <article><span class="rank">01</span><div><strong>Authentication Investigation</strong><small>research · project</small></div><span class="score">0.94</span></article>
-        <article><span class="rank">02</span><div><strong>Token storage decision</strong><small>decision · project</small></div><span class="score">0.81</span></article>
-        <article><span class="rank">03</span><div><strong>API authentication docs</strong><small>document · global</small></div><span class="score">0.73</span></article>
+        <article><span class="rank">1</span><div><strong>Authentication Investigation</strong><small>research · project</small></div><span class="score">0.94</span></article>
+        <article><span class="rank">2</span><div><strong>Token storage decision</strong><small>decision · project</small></div><span class="score">0.81</span></article>
+        <article><span class="rank">3</span><div><strong>API authentication docs</strong><small>document · global</small></div><span class="score">0.73</span></article>
       </div>
-      <footer>SQLite FTS5 BM25 <b>+</b> local vectors <b>+</b> hybrid ranking</footer>
+      <footer>Full-text search <b>+</b> vector search <b>+</b> hybrid ranking</footer>
     </div>
   </section>
 
   <section id="clients" class="clients shell">
     <header class="section-heading borderless-heading">
-      <p class="section-index">05 / CLIENTS</p>
+      <p class="section-index">CLIENTS</p>
       <h2>Change the agent.<br /><span>Keep yourself.</span></h2>
     </header>
     <div class="client-network">
       <div class="network-grid" aria-hidden="true"></div>
       <div class="memory-core"><BrandMark class="core-brand-mark" /><p>YOUR MEMORY</p><strong>one persistent layer</strong></div>
       <div class="network-axis axis-x" aria-hidden="true"></div><div class="network-axis axis-y" aria-hidden="true"></div>
-      <article class="agent-card a1"><small>01</small><strong>Codex</strong><span>connected</span></article>
-      <article class="agent-card a2"><small>02</small><strong>Claude Code</strong><span>connected</span></article>
-      <article class="agent-card a3"><small>03</small><strong>OpenCode</strong><span>connected</span></article>
-      <article class="agent-card a4"><small>04</small><strong>Gemini CLI</strong><span>connected</span></article>
-      <article class="agent-card a5"><small>05</small><strong>Antigravity</strong><span>connected</span></article>
-      <article class="agent-card a6"><small>06</small><strong>Any MCP client</strong><span>ready</span></article>
+      <article class="agent-card a1"><strong>Codex</strong><span>MCP</span></article>
+      <article class="agent-card a2"><strong>Claude Code</strong><span>MCP</span></article>
+      <article class="agent-card a3"><strong>OpenCode</strong><span>Plugin</span></article>
+      <article class="agent-card a4"><strong>Gemini CLI</strong><span>MCP</span></article>
+      <article class="agent-card a5"><strong>Antigravity</strong><span>MCP</span></article>
+      <article class="agent-card a6"><strong>Other MCP clients</strong><span>Stdio</span></article>
     </div>
   </section>
 
   <section class="persona-strip shell">
     <div class="persona-copy">
-      <p class="section-index">06 / PERSONA</p>
+      <p class="section-index">PERSONA</p>
       <h2>The model can change.<br /><span>The persona stays.</span></h2>
     </div>
     <div class="persona-overlay">
@@ -138,7 +144,7 @@ import CopyIcon from '../components/CopyIcon.astro';
 
   <section class="project-identity shell">
     <header class="section-heading split-heading">
-      <p class="section-index">07 / PROJECT IDENTITY</p>
+      <p class="section-index">PROJECT IDENTITY</p>
       <h2>Memory follows<br />the repository.</h2>
     </header>
     <div class="identity-diagram">
@@ -153,29 +159,29 @@ import CopyIcon from '../components/CopyIcon.astro';
 
   <section id="security" class="local-first shell">
     <header class="split-heading local-heading">
-      <p class="section-index">08 / LOCAL FIRST</p>
+      <p class="section-index">LOCAL FIRST</p>
       <h2>Your memory<br />belongs to you.</h2>
     </header>
     <div class="mode-grid">
-      <article><span>01</span><h3>Local</h3><p>Run entirely on your machine. No hosted vector database required.</p></article>
-      <article><span>02</span><h3>Hybrid</h3><p>Keep the local runtime and optionally synchronize portable memory.</p></article>
-      <article><span>03</span><h3>Cloud</h3><p>Carry memory between environments when portability matters.</p></article>
+      <article><h3>Local storage</h3><p>Notebook files stay in Markdown. The stable release builds its search index in a local SQLite database.</p></article>
+      <article><h3>PostgreSQL</h3><p>The preview manages its own database with pgvector. Tested on Windows and Linux x64, and on Intel and Apple Silicon Macs.</p></article>
+      <article><h3>Cloud snapshots</h3><p>Optionally save portable ZIP checkpoints through Turso, on demand or on a schedule you choose.</p></article>
     </div>
-    <div class="local-facts"><span>SQLite</span><span>Local embeddings</span><span>No external vector DB</span><span>No telemetry</span></div>
+    <div class="local-facts"><span>Markdown Notebook</span><span>Local embeddings</span><span>Project isolation</span><span>No telemetry</span></div>
   </section>
 
   <section id="install" class="install shell">
     <div class="install-grid install-cta-grid">
       <header>
-        <p class="section-index">09 / GET STARTED</p>
+        <p class="section-index">GET STARTED</p>
         <h2>Give your agent<br />a memory.</h2>
-        <p class="install-copy">Install or remove memory_plugin across all supported clients in one shot, or choose a single client from Quick Start above.</p>
+        <p class="install-copy">Configure all supported clients at once or choose the specific client you use.</p>
       </header>
       <div class="install-summary">
         <span class="install-summary-label">QUICK START</span>
-        <strong>All clients first.<br />Fine-grained below.</strong>
-        <p>The first block handles every supported client. The second block keeps per-client setup explicit when you only want one integration.</p>
-        <a href="#top">Back to Quick Start <span>↑</span></a>
+        <strong>Choose your<br />release channel.</strong>
+        <p>Use the stable SQLite release or try the managed PostgreSQL preview on npm's next channel.</p>
+        <a href="#quick-start">Back to Quick Start <span>↑</span></a>
       </div>
     </div>
     <div class="install-actions">
