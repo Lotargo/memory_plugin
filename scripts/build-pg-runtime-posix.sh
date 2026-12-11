@@ -14,7 +14,8 @@ read -r PG_VERSION PG_SHA VECTOR_TAG VECTOR_COMMIT <<< "$VERSIONS"
 mkdir -p "$DEST"
 WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/memory-pg-build.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
-PREFIX="$WORK/install"
+# PostgreSQL otherwise adds "/postgresql" to shared/extension directories.
+PREFIX="$WORK/pgsql"
 RUNTIME="$WORK/runtime"
 mkdir -p "$RUNTIME"/{bin,lib,licenses}
 
@@ -35,6 +36,8 @@ fi
 ./configure --prefix="$PREFIX" --disable-rpath --without-icu --without-readline --without-zlib > "$WORK/configure.log" || { tail -100 "$WORK/configure.log"; exit 1; }
 make -s -j"$JOBS"
 make -s install
+test "$("$PREFIX/bin/pg_config" --pkglibdir)" = "$PREFIX/lib"
+test "$("$PREFIX/bin/pg_config" --sharedir)" = "$PREFIX/share"
 for module in pg_trgm ltree; do
   make -s -j"$JOBS" -C "contrib/$module"
   make -s -C "contrib/$module" install
