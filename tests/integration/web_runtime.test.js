@@ -162,6 +162,8 @@ try {
   const off = await setWebAutostart(false);
   assert.equal(off.enabled, false);
   assert.equal(fs.existsSync(startupPath()), false);
+  // Only this isolated test opts into exercising real autostart, even under CI.
+  delete process.env.CI;
   delete process.env.MEMORY_DISABLE_WEB_AUTOSTART;
   delete process.env.MEMORY_DISABLE_BACKGROUND_SYNC;
   assert.deepEqual(await autoStartWeb(), { skipped: true }, 'explicit off survives new client startups');
