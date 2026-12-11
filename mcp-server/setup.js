@@ -373,14 +373,21 @@ export async function runSetup(args = process.argv.slice(2)) {
   }
 
   const initPgRequested = lowerArgs.includes("--init-pg");
+  const prefetchPg = !lowerArgs.includes("--defer-pg") &&
+    process.env.MEMORY_PG_NO_AUTO_PROVISION !== "1" &&
+    !process.env.MEMORY_PG_BIN_DIR;
   try {
     const { getPgRuntimeStatus, ensurePgRunning } = await import("./db/pg_runtime.js");
+    const status = await getPgRuntimeStatus();
+    if (!status.externalConfigured && !status.binariesReady && (initPgRequested || prefetchPg)) {
+      // Fetch while the user is in setup, rather than spending the first MCP
+      // request's deadline on downloading and unpacking a runtime.
+      const { ensurePgBinaries } = await import("./db/pg_binary_manager.js");
+      console.log("  [INFO] PostgreSQL: downloading the portable runtime for this platform...");
+      await ensurePgBinaries();
+      console.log("  [OK] PostgreSQL: portable runtime verified and installed.");
+    }
     if (initPgRequested) {
-      const preStatus = await getPgRuntimeStatus();
-      if (!preStatus.externalConfigured && !preStatus.binariesReady) {
-        const { ensurePgBinaries } = await import("./db/pg_binary_manager.js");
-        await ensurePgBinaries();
-      }
       const pg = await ensurePgRunning();
       console.log(
         pg.managed === false
@@ -388,12 +395,9 @@ export async function runSetup(args = process.argv.slice(2)) {
           : `  [OK] PostgreSQL runtime ready on ${pg.host}:${pg.port} (pid=${pg.pid})`
       );
     } else {
-      const status = await getPgRuntimeStatus();
-      console.log(
-        status.externalConfigured
-          ? `  [INFO] PostgreSQL: external (${status.externalSource})`
-          : `  [INFO] PostgreSQL: ${status.binariesReady ? "binaries ready" : "will provision on first use"}; cluster ${status.running ? `running on port ${status.port}` : status.initialized ? "initialized" : "uninitialized"}`
-      );
+      if (status.externalConfigured) console.log(`  [INFO] PostgreSQL: external (${status.externalSource})`);
+      else if (status.binariesReady) console.log(`  [INFO] PostgreSQL: binaries ready; cluster ${status.running ? `running on port ${status.port}` : status.initialized ? "initialized" : "uninitialized"}`);
+      else if (!prefetchPg) console.log("  [INFO] PostgreSQL: runtime provisioning deferred.");
     }
   } catch (err) {
     if (initPgRequested) {
@@ -401,7 +405,8 @@ export async function runSetup(args = process.argv.slice(2)) {
       process.exitCode = 1;
       throw err;
     }
-    console.log("  [SKIP] PostgreSQL runtime status check skipped:", err.message);
+    console.log("  [WARN] PostgreSQL runtime is not ready:", err.message);
+    console.log("  [INFO] Retry with setup --init-pg before opening the client.");
   }
 
   try {

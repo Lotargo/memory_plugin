@@ -82,7 +82,7 @@ function printUsage() {
 
 Usage:
   memory_plugin                      Start the MCP server on stdio (default)
-  memory_plugin setup [--opencode|--claude|--codex|--gemini|--antigravity] [--api-key <TOKEN>] [--mode <MODE>]
+  memory_plugin setup [--opencode|--claude|--codex|--gemini|--antigravity] [--api-key <TOKEN>] [--mode <MODE>] [--defer-pg|--init-pg]
   memory_plugin setup --uninstall [--purge] [--purge-cache] [--dry-run] [--yes]
   memory_plugin uninstall [--purge] [--purge-cache] [--dry-run] [--yes] [--opencode|--claude|--codex|--gemini|--antigravity]
   memory_plugin pg status|start|stop|migrate-sqlite Manage local PostgreSQL runtime

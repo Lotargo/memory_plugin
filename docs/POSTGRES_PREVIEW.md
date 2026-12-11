@@ -8,7 +8,7 @@
 npx -y @lotargo/memory_plugin@2.0.0-beta.1 setup --codex
 ```
 
-Replace `--codex` with `--opencode`, `--claude`, `--gemini` or `--antigravity` as needed, then restart the client. The first operation that needs the database downloads a checksum-verified runtime from the [GitHub assets](https://github.com/Lotargo/memory_plugin/releases/tag/pg-runtime-v17.12-vec0.8.7) and starts it under the current user. Subsequent sessions reuse the installed runtime. No PostgreSQL service, Docker, Homebrew, build toolchain or PostgreSQL account is required.
+Replace `--codex` with `--opencode`, `--claude`, `--gemini` or `--antigravity` as needed, then restart the client. Setup downloads a checksum-verified runtime from the [GitHub assets](https://github.com/Lotargo/memory_plugin/releases/tag/pg-runtime-v17.12-vec0.8.7) so the first client request does not have to wait for the download. The plugin starts PostgreSQL under the current user on first database use. Subsequent sessions reuse the installed runtime. No PostgreSQL service, Docker, Homebrew, build toolchain or PostgreSQL account is required.
 
 The managed preview targets Windows x64, Linux x64 with glibc (tested on Ubuntu 22.04), and macOS 15 on Apple Silicon and Intel. Other architectures and Linux musl builds are not covered. An existing PostgreSQL server with `vector`, `pg_trgm` and `ltree` can be used via `MEMORY_POSTGRES_URL` instead.
 

@@ -29,7 +29,7 @@ AI coding assistants lose preferences, architectural decisions and investigation
 
 - Node.js **22.16+ in the 22.x branch, or 24+** (`^22.16.0 || >=24.0.0`); Node 23 is excluded.
 - npm/npx and a supported coding client or another MCP-capable client.
-- The preview provides a managed PostgreSQL runtime for Windows x64, Linux x64 (glibc), and macOS on Intel or Apple Silicon. First use needs network access to the GitHub release assets. No system PostgreSQL, Docker or Homebrew is required.
+- The preview provides a managed PostgreSQL runtime for Windows x64, Linux x64 (glibc), and macOS on Intel or Apple Silicon. Initial setup needs network access to the GitHub release assets. No system PostgreSQL, Docker or Homebrew is required.
 
 CPU execution is the stable default. WebGPU is experimental.
 
@@ -116,7 +116,7 @@ See [memory architecture](https://github.com/Lotargo/memory_plugin/blob/main/doc
 
 ## Storage, Privacy, and Security
 
-Working memory stays local: Markdown Notebook files, PostgreSQL indexes with pgvector, and archived source text. The plugin downloads and verifies its platform's portable PostgreSQL on first use and starts a private loopback instance. Optional `cloud-snapshots` mode stores full ZIP checkpoints in Turso; it does not perform live synchronization. Snapshot upload is manual by default and can be scheduled explicitly.
+Working memory stays local: Markdown Notebook files, PostgreSQL indexes with pgvector, and archived source text. Setup downloads and verifies its platform's portable PostgreSQL. The plugin starts a private loopback instance when it needs the database. Optional `cloud-snapshots` mode stores full ZIP checkpoints in Turso; it does not perform live synchronization. Snapshot upload is manual by default and can be scheduled explicitly.
 
 - Agent scope `all` means **global + current project**, keeping unrelated project memory isolated.
 - No telemetry or analytics are sent.

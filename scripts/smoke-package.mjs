@@ -86,7 +86,7 @@ try {
   if (archiveArg) {
     assert.deepEqual(requests, ['/pg-runtime-manifest.json', '/' + resolve(archiveArg).split(sep).at(-1)],
       'a fresh package must fetch the manifest and archive once, then reuse the installed runtime');
-    console.log('PASS automatic first-use PostgreSQL download, checksum verification and cached reuse.');
+    console.log('PASS automatic PostgreSQL download during setup, checksum verification and cached reuse.');
   }
   } else {
   const { createDocxFixture } = await import('../tests/fixtures/docx_fixture.js');
@@ -100,8 +100,10 @@ try {
   const { StdioClientTransport } = await imported('@modelcontextprotocol/sdk/dist/esm/client/stdio.js');
   const pkg = JSON.parse(await readFile(join(pkgRoot, 'package.json'), 'utf8'));
   const boot = join(pkgRoot, pkg.bin['memory-plugin']);
-  const setup = await run(process.execPath, [boot, 'setup'], { cwd: root, env, windowsHide: true, timeout: 30000 });
+  const setup = await run(process.execPath, [boot, 'setup'], { cwd: root, env, windowsHide: true, timeout: 160000 });
   assert.match(setup.stdout, /Configured 5 environment\(s\)/);
+  if (!env.MEMORY_PG_BIN_DIR) assert.match(setup.stdout, /portable runtime verified and installed/);
+  assert.ok(!existsSync(join(env.MEMORY_DIR, 'pgdata')), 'setup should provision binaries without starting a cluster');
   const { resolveClientPaths } = await import(pathToFileURL(join(pkgRoot, 'mcp-server/client_paths.js')).href);
   const paths = resolveClientPaths();
   const json = async file => JSON.parse(await readFile(file, 'utf8'));
