@@ -274,17 +274,17 @@ export async function runExpandedFeaturesTests() {
     assert(ingestRes.micro_chunks_count > 0, "E2E: Should generate chunks");
 
     // Verify DB entries
-    const docRow = await db.prepare("SELECT * FROM documents WHERE id = ?").get(ingestRes.doc_id);
+    const docRow = await db.get("SELECT * FROM documents WHERE id = $1", [ingestRes.doc_id]);
     assert.strictEqual(docRow.title, "Inventory Log", "E2E: DB Document title match");
 
-    const ftsHits = await db.prepare("SELECT * FROM micro_chunks_fts WHERE micro_chunks_fts MATCH 'Widget A';").all();
+    const ftsHits = await db.all("SELECT * FROM micro_chunks WHERE fts_en @@ plainto_tsquery('english', 'Widget A')");
     assert(ftsHits.length >= 1, "E2E: FTS query should find Widget A");
 
-    const microChunkRow = await db.prepare("SELECT content FROM micro_chunks WHERE doc_id = ?").all(ingestRes.doc_id);
+    const microChunkRow = await db.all("SELECT content FROM micro_chunks WHERE doc_id = $1", [ingestRes.doc_id]);
     const rowContentText = microChunkRow.map(r => r.content).join("\n");
     assert(rowContentText.includes("- Product: Widget A"), "E2E: Record contents must exist in RAG database");
 
-    db.close();
+    await db.close();
     console.log("  [PASS] End-to-End Ingestion Integration OK");
 
     console.log("✅ ALL EXPANDED PARSING & DOCUMENT RETRIEVAL TESTS PASSED!");

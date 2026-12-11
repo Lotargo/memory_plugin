@@ -113,7 +113,7 @@ export function buildMarkdownReport({ ingestMetrics, qualityComp, totalTimeSec }
 |---|---|---|
 | **Layer 1: Notebook Store** | [OK] PASSED | 100% precision instant recall of user identity/preferences without vector loss |
 | **Layer 2: RAG Knowledge Base** | [OK] PASSED | Dynamic multi-tier chunking, hybrid BM25 + Vector RSF/RRF scoring, GraphRAG symbols |
-| **Architectural Isolation** | [OK] PASSED | Zero crosstalk between persistent Notebook facts and RAG SQLite index |
+| **Architectural Isolation** | [OK] PASSED | Zero crosstalk between persistent Notebook facts and RAG PostgreSQL index |
 
 ---
 
@@ -125,10 +125,10 @@ export function buildMarkdownReport({ ingestMetrics, qualityComp, totalTimeSec }
 | **Total Medium Sections** | **${ingestMetrics.totalSections} sections** | Medium hierarchy level (500–1000 tokens) |
 | **Total Micro-Chunks** | **${ingestMetrics.totalMicroChunks} chunks** | Small micro-chunk level (100–250 tokens) |
 | **Total ONNX Vectors Computed** | **${ingestMetrics.totalMicroChunks} vectors** | 384-dimensional Float32Array dense vectors |
-| **Total Ingestion Duration** | **${ingestMetrics.durationSec} s** | Including ONNX model inference & SQLite transactions |
+| **Total Ingestion Duration** | **${ingestMetrics.durationSec} s** | Including ONNX model inference & PostgreSQL transactions |
 | **Ingestion Throughput** | **${ingestMetrics.docsPerSec} docs/sec** | Real end-to-end ingestion throughput |
 | **Vector Calculation Speed** | **${ingestMetrics.chunksPerSec} vectors/sec** | ONNX CPU inference speed |
-| **SQLite Index Size** | **${ingestMetrics.dbSizeMB} MB** | DB containing FTS5, micro-chunks, and Float32 vectors |
+| **PostgreSQL Schema Size** | **${ingestMetrics.dbSizeMB} MB** | Tables + GIN/HNSW indexes for chunks and dense vectors |
 | **Blob Storage Footprint** | **${ingestMetrics.blobSizeMB} MB** | Content-addressable SHA-256 compressed store |
 | **RAM Memory Footprint (pre-GC Δ, ${memBaselineLabel})** | **${ingestMetrics.ramUsageMB} MB** | heapUsed + external delta, ingestion-only (ONNX model load excluded). Upper bound incl. transient garbage. Negative Δ = loop reclaimed more warmup garbage than it allocated. |
 | **RAM Memory Footprint (post-GC settled Δ)** | **${ingestMetrics.settledRamUsageMB ?? "—"} MB** | After forced GC; persistent footprint retained by ingestion (sqlite cache, etc.) |
@@ -212,7 +212,7 @@ ${rrfGridRows}
 | p99 | ${qualityComp.latency?.p99 ?? "—"} |
 | Max | ${qualityComp.latency?.max ?? "—"} |
 
-*Pre-fetch latency includes FTS5 query + ONNX embedding inference + full vector scan + SQLite join. All fusion modes operate on the pre-fetched candidate lists, so per-mode latency deltas vs BM25 are negligible (in-memory).*
+*Pre-fetch latency includes PostgreSQL FTS query + ONNX embedding inference + pgvector scan/join. All fusion modes operate on the pre-fetched candidate lists, so per-mode latency deltas vs BM25 are negligible (in-memory).*
 
 ---
 
@@ -265,12 +265,13 @@ async function runFullBenchmarkSuite() {
   // Clean up test DB
   if (ingestMetrics.dbInstance) {
     try {
-      ingestMetrics.dbInstance.close();
+      await ingestMetrics.dbInstance.close();
     } catch {}
   }
-  if (existsSync(dirname(ingestMetrics.dbPath))) {
+  const benchTempDir = ingestMetrics.tempDir || (ingestMetrics.blobDir && dirname(ingestMetrics.blobDir));
+  if (benchTempDir && existsSync(benchTempDir)) {
     try {
-      rmSync(dirname(ingestMetrics.dbPath), { recursive: true, force: true });
+      rmSync(benchTempDir, { recursive: true, force: true });
     } catch {}
   }
 

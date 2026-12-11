@@ -1,3 +1,4 @@
+import { safeJsonStringify } from "../../db/pg_database.js";
 import { inspectKnowledge } from "../../services/knowledge_service.js";
 
 export const KNOWLEDGE_INSPECT_DESCRIPTION = "Inspect saved local knowledge: targets/list/read/hierarchy/chunk/links/graph are offline and never run models. search offers explicit lexical or local-cached dense retrieval with index/snippet results; search-status only reads model availability. Requires explicit scopeKey and exact entity IDs; includeGlobal adds global sources. Both graph endpoints and retrieval parents are scope checked. Unknown legacy provenance remains UNKNOWN. This is retrieval preview, not proof of injection or agent use. No vectors are exported and no document data is mutated.";
@@ -24,9 +25,9 @@ export const KNOWLEDGE_INSPECT_FIELDS = {
   textOffset: { type: "number", description: "Chunk text offset in Unicode code points" },
 };
 export async function inspectKnowledgeTool(input) {
-  try { return { content: [{ type: "text", text: JSON.stringify(await inspectKnowledge(input), null, 2) }] }; }
+  try { return { content: [{ type: "text", text: safeJsonStringify(await inspectKnowledge(input), 2) }] }; }
   catch (error) {
     const known = ["INVALID", "NOT_FOUND", "CONFLICT", "UNSUPPORTED", "BUSY", "MIGRATION_REQUIRED"].includes(error.code);
-    return { isError: true, content: [{ type: "text", text: JSON.stringify({ code: known ? error.code : "STORAGE_UNAVAILABLE", error: known ? error.message : "Local knowledge storage is unavailable." }) }] };
+    return { isError: true, content: [{ type: "text", text: safeJsonStringify({ code: known ? error.code : "STORAGE_UNAVAILABLE", error: known ? error.message : "Local knowledge storage is unavailable." }) }] };
   }
 }

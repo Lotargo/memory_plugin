@@ -36,27 +36,32 @@ try {
   fs.mkdirSync(repo);
   execFileSync('git', ['init', repo], { stdio: 'pipe' });
   execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://example.test/team/registration.git']);
-  let db = await getDatabase(), sql = db.localDb;
+  let db = await getDatabase(), sql = db;
   globalThis.fetch = async () => { throw new Error('Network forbidden'); };
-  sql.prepare('INSERT INTO documents (id,path,blob_hash,title,checksum,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
-    .run('unrelated-doc', 'archived/unrelated', missingHash, 'Unrelated missing source', missingHash, 1, 1);
-  sql.prepare('INSERT INTO document_scopes (doc_id,scope_key,created_at) VALUES (?,?,?)')
-    .run('unrelated-doc', 'git:example.test/team/other', 1);
+  await sql.run('INSERT INTO documents (id,path,blob_hash,title,checksum,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+    ['unrelated-doc', 'archived/unrelated', missingHash, 'Unrelated missing source', missingHash, 1, 1]);
+  await sql.run('INSERT INTO document_scopes (doc_id,scope_key,created_at) VALUES ($1,$2,$3)',
+    ['unrelated-doc', 'git:example.test/team/other', 1]);
   const sourceText = 'Project source survives moving its checkout.';
   const sourcePath = join(repo, 'source.md');
   fs.writeFileSync(sourcePath, sourceText);
   const sourceBlob = await saveBlob(sourceText);
-  sql.prepare('INSERT INTO documents (id,path,blob_hash,title,checksum,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
-    .run('project-doc', sourcePath, sourceBlob.hash, 'Project source', sourceBlob.hash, 1, 1);
-  sql.prepare('INSERT INTO document_scopes (doc_id,scope_key,created_at) VALUES (?,?,?)')
-    .run('project-doc', key, 1);
+  await sql.run('INSERT INTO documents (id,path,blob_hash,title,checksum,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+    ['project-doc', sourcePath, sourceBlob.hash, 'Project source', sourceBlob.hash, 1, 1]);
+  await sql.run('INSERT INTO document_scopes (doc_id,scope_key,created_at) VALUES ($1,$2,$3)',
+    ['project-doc', key, 1]);
   await memory.writeMemory(key, [fact]);
-  sql.prepare('INSERT INTO knowledge_links (id,fact_key,fact_text,doc_id,created_at) VALUES (?,?,?,?,?)')
-    .run('project-link', key, factBody(fact), 'project-doc', 1);
+  await sql.run('INSERT INTO knowledge_links (id,fact_key,fact_text,doc_id,created_at) VALUES ($1,$2,$3,$4,$5)',
+    ['project-link', key, factBody(fact), 'project-doc', 1]);
   const notebook = fs.readFileSync(memory.storeFilePath(key), 'utf8');
-  const ragState = () => JSON.stringify(ragTables.map(table => sql.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
-  const before = ragState();
-  assert.equal(hasKnowledgeSchema(sql), false);
+  const orderBy = {
+    document_scopes: 'ORDER BY doc_id, scope_key',
+    graph_edges: 'ORDER BY source_id, target_id, relation_type',
+    rag_document_tombstones: 'ORDER BY doc_id',
+  };
+  const ragState = async () => JSON.stringify(await Promise.all(ragTables.map(table => sql.all(`SELECT * FROM ${table} ${orderBy[table] || 'ORDER BY id'}`))));
+  const before = await ragState();
+  assert.equal(await hasKnowledgeSchema(sql), false);
   await assert.rejects(checkpoints.capture(), { code: 'ENOENT' });
 
   // Registration must work even when an unrelated archived source is missing.
@@ -67,8 +72,8 @@ try {
   assert.equal(linked.backupId, null);
   assert.equal(linked.restoreCommand, null);
   assert.equal((await projectRequest({ action: 'inspect', directory: repo })).registered, true);
-  assert.equal(hasKnowledgeSchema(sql), false, 'registry changes must not activate the knowledge schema');
-  assert.equal(ragState(), before);
+  assert.equal(await hasKnowledgeSchema(sql), false, 'registry changes must not activate the knowledge schema');
+  assert.equal(await ragState(), before);
   assert.equal(fs.readFileSync(memory.storeFilePath(key), 'utf8'), notebook);
   assert.equal(checkpoints.state().records.length, 0);
   const preview = await projectRequest({ action: 'preview', operation: 'link', directory: repo });
@@ -76,23 +81,26 @@ try {
   await assert.rejects(projectRequest({ action: 'apply', operation: 'link', directory: repo, previewToken: preview.previewToken }), { code: 'CONFIRMATION' });
   // A SQL failure must roll back identity and alias publication together.
   await executeProjectOperation('unlink', { directory: repo, purge: true });
-  sql.exec("CREATE TRIGGER reject_registration_alias BEFORE INSERT ON project_aliases BEGIN SELECT RAISE(ABORT, 'registration rejected'); END");
+  await sql.exec(`CREATE OR REPLACE FUNCTION reject_registration_alias_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'registration rejected'; END; $$;
+    CREATE TRIGGER reject_registration_alias BEFORE INSERT ON project_aliases
+    FOR EACH ROW EXECUTE FUNCTION reject_registration_alias_fn();`);
   await assert.rejects(executeProjectOperation('link', { directory: repo }), /registration rejected/);
   assert.equal((await projectRequest({ action: 'inspect', directory: repo })).registered, false);
-  assert.equal(sql.prepare('SELECT count(*) AS n FROM project_aliases WHERE identity_key=?').get(key).n, 0);
-  sql.exec('DROP TRIGGER reject_registration_alias');
+  assert.equal((await sql.get('SELECT count(*) AS n FROM project_aliases WHERE identity_key = $1', [key])).n, 0);
+  await sql.exec('DROP TRIGGER IF EXISTS reject_registration_alias ON project_aliases; DROP FUNCTION IF EXISTS reject_registration_alias_fn();');
 
-  // Registry-only publication is complete at the SQLite commit even if the
+  // Registry-only publication is complete at the commit even if the
   // process exits before returning; it needs no Notebook recovery journal.
   const serviceUrl = new URL('../../mcp-server/services/project_service.js', import.meta.url).href;
   const p = await projectRequest({ action: 'preview', operation: 'link', directory: repo });
-  closeDatabase();
+  await closeDatabase();
   const exited = spawnSync(process.execPath, ['--input-type=module', '-e', `const {projectRequest}=await import(${JSON.stringify(serviceUrl)});await projectRequest(${JSON.stringify({ action: 'apply', operation: 'link', directory: repo, previewToken: p.previewToken, confirm: true })},{afterCommit(){process.exit(73)}});`], { env: process.env, encoding: 'utf8' });
   assert.equal(exited.status, 73, exited.stderr);
   assert.equal((await projectRequest({ action: 'inspect', directory: repo })).registered, true);
-  db = await getDatabase(); sql = db.localDb;
+  db = await getDatabase(); sql = db;
   assert.equal(fs.existsSync(join(memory.MEMORY_DIR, '.knowledge-journal.json')), false);
-  assert.equal(hasKnowledgeSchema(sql), false);
+  assert.equal(await hasKnowledgeSchema(sql), false);
 
   // Compatibility adapters exercise the same service; retries remain safe.
   const calls = new Map();
@@ -105,26 +113,26 @@ try {
   const { MemoryPlugin } = await import('../../opencode-plugin/index.js');
   const plugin = await MemoryPlugin({ client: {} });
   assert.equal(JSON.parse(await plugin.tool.link_project_memory.execute({ directory: repo })).key, key);
-  assert.equal(sql.prepare('SELECT count(*) AS n FROM project_aliases WHERE identity_key=?').get(key).n, 3);
+  assert.equal((await sql.get('SELECT count(*) AS n FROM project_aliases WHERE identity_key = $1', [key])).n, 3);
   await apply({ operation: 'unlink', directory: repo });
   assert.equal((await projectRequest({ action: 'inspect', directory: repo })).registered, true);
   await executeProjectOperation('unlink', { directory: repo, purge: true });
-  assert.equal(ragState(), before);
+  assert.equal(await ragState(), before);
   assert.equal(fs.readFileSync(memory.storeFilePath(key), 'utf8'), notebook);
-  assert.equal(hasKnowledgeSchema(sql), false);
+  assert.equal(await hasKnowledgeSchema(sql), false);
 
   // Modern schema and a corrupt blob must have the same registry-only behavior.
-  createKnowledgeSchema(sql);
-  sql.prepare("UPDATE knowledge_links SET fact_id=?,status='valid',source_revision=1 WHERE id=?")
-    .run('preserve', 'project-link');
-  rebuildLinkProjections(sql);
-  const modernBefore = ragState();
+  await createKnowledgeSchema(sql);
+  await sql.run("UPDATE knowledge_links SET fact_id = $1, status='valid', source_revision=1 WHERE id = $2",
+    ['preserve', 'project-link']);
+  await rebuildLinkProjections(sql);
+  const modernBefore = await ragState();
   const blobPath = getBlobPath(missingHash, BLOBS_DIR);
   fs.mkdirSync(join(blobPath, '..'), { recursive: true });
   fs.writeFileSync(blobPath, 'corrupt gzip');
   await executeProjectOperation('link', { directory: repo });
   await executeProjectOperation('unlink', { directory: repo });
-  assert.equal(ragState(), modernBefore);
+  assert.equal(await ragState(), modernBefore);
   fs.unlinkSync(blobPath);
   assert.equal(checkpoints.state().records.length, 0);
 
@@ -152,11 +160,11 @@ try {
   await executeProjectOperation('link', { directory: nested });
   assert.equal(await memory.projectKey(null, nested), key);
   assert.equal(fs.readFileSync(memory.storeFilePath(key), 'utf8'), notebook);
-  assert.equal(ragState(), modernBefore);
+  assert.equal(await ragState(), modernBefore);
   assert.equal(await readBlob(sourceBlob.hash), sourceText);
   assert.equal(fs.existsSync(sourcePath), false);
-  assert.equal(sql.prepare('SELECT identity_key FROM project_aliases WHERE alias=?').get('path:' + memory.canonicalPath(repo)).identity_key, key);
-  assert.equal(sql.prepare('SELECT identity_key FROM project_aliases WHERE alias=?').get('path:' + memory.canonicalPath(oldRepo)).identity_key, key, 'retain other paths as history; they may also be valid clones');
+  assert.equal((await sql.get('SELECT identity_key FROM project_aliases WHERE alias = $1', ['path:' + memory.canonicalPath(repo)])).identity_key, key);
+  assert.equal((await sql.get('SELECT identity_key FROM project_aliases WHERE alias = $1', ['path:' + memory.canonicalPath(oldRepo)])).identity_key, key, 'retain other paths as history; they may also be valid clones');
 
   // A repository without remotes keeps its local identity on a directory move
   // that preserves the repository basename, under the existing local-key rule.
@@ -186,13 +194,13 @@ try {
   await assert.rejects(apply({ operation: 'relink', sourceKey: key, targetKey: 'git:example.test/team/target', remote: 'https://example.test/team/target.git' }), { code: 'ENOENT' });
   assert.equal(fs.readFileSync(legacyPath, 'utf8'), legacyBytes);
   assert.equal(fs.readFileSync(memory.storeFilePath(key), 'utf8'), notebook);
-  assert.equal(ragState(), modernBefore);
+  assert.equal(await ragState(), modernBefore);
   assert.equal(checkpoints.state().records.length, 0);
   assert.equal(fs.existsSync(join(memory.MEMORY_DIR, '.knowledge-journal.json')), false);
   // Repair the test fixture with exact source bytes; a move now saves a
   // restoreable full checkpoint and preserves the original legacy Notebook.
   const saved = await saveBlob('Unrelated source bytes');
-  sql.prepare('UPDATE documents SET blob_hash=?,checksum=? WHERE id=?').run(saved.hash, saved.hash, 'unrelated-doc');
+  await sql.run('UPDATE documents SET blob_hash = $1, checksum = $2 WHERE id = $3', [saved.hash, saved.hash, 'unrelated-doc']);
   const migrated = await executeProjectOperation('link', { directory: repo });
   assert.equal(migrated.migrated, true);
   assert.ok(fs.existsSync(migrated.backup));
@@ -200,11 +208,15 @@ try {
   assert.equal(backup.payload.notebooks.find(n => n.file === memory.memoryFileName(legacyKey)).content, legacyBytes);
   assert.ok(migrated.restoreCommand.includes(migrated.backupId));
   assert.equal(fs.existsSync(legacyPath), false);
-  assert.equal(captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig()).blobs[saved.hash], 'Unrelated source bytes');
+  assert.equal((await captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig())).blobs[saved.hash], 'Unrelated source bytes');
   console.log('PASS project registration: physical checkout moves, remote/local identities, subdirectories, archived source readback, missing/corrupt unrelated blob, atomic rollback/process exit, CLI/MCP/OpenCode, mandatory verified backup for memory moves.');
 } finally {
   globalThis.fetch = nativeFetch;
-  closeDatabase();
+  await closeDatabase();
+  if (!process.env.MEMORY_PG_TEST_URL) {
+    const { stopPgRuntime } = await import('../../mcp-server/db/pg_runtime.js');
+    await stopPgRuntime({ memoryDir: process.env.MEMORY_DIR }).catch(() => {});
+  }
   const absoluteRoot = fs.realpathSync(root);
   assert.ok(absoluteRoot.startsWith(fs.realpathSync(tmpdir())));
   fs.rmSync(absoluteRoot, { recursive: true, force: true, maxRetries: 5 });

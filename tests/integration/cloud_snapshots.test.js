@@ -36,26 +36,25 @@ let api;
 try {
   updateConfig({ mode: "cloud-snapshots" });
   const db = await getDatabase();
-  db.localDb.exec("PRAGMA foreign_keys=ON");
   api = new CloudSnapshots({ db, client: spy, now: () => clock, config: () => settings,
     saveConfig: partial => { settings = { ...settings, ...partial }; return settings; } });
   await writeMemory("global", ["- [rule] Simple to complex", `- [fixture] ${"repeat text ".repeat(5000)}`]);
   await writeMemory("git:example.com/project-one", ["- [a] durable project fact"]);
   await writeMemory("git:example.com/project-two", ["- [b] second project"]);
   const note = await rememberNote({ title: "Snapshot source", content: "Useful source material for restoration. ".repeat(12), scope: "global", generateEmbeddings: false });
-  const doc = db.localDb.prepare("SELECT * FROM documents").get();
+  const doc = await db.get("SELECT * FROM documents");
   assert.ok(doc, JSON.stringify(note));
-  const section = db.localDb.prepare("SELECT * FROM sections").get();
-  const chunk = db.localDb.prepare("SELECT * FROM micro_chunks").get();
-  db.localDb.prepare("UPDATE micro_chunks SET vector=? WHERE id=?").run(Buffer.from(new Float32Array([0.1, 0.2, 0.3]).buffer), chunk.id);
-  db.localDb.prepare("INSERT INTO project_identities VALUES (?,?,?,?,?)").run("git:example.com/project-one", "one", "example.com/project-one", clock, clock);
-  db.localDb.prepare("INSERT INTO project_aliases VALUES (?,?,?,?)").run("path:F:/one", "git:example.com/project-one", "path", clock);
-  db.localDb.prepare("INSERT INTO document_scopes VALUES (?,?,?)").run(doc.id, "git:example.com/project-one", clock);
-  db.localDb.prepare("INSERT INTO knowledge_links VALUES (?,?,?,?,?,?,?,?,?,?)").run("link", "git:example.com/project-one", "durable project fact", doc.id, section.id, 1, 2, "SUPPORTS", null, clock);
-  db.localDb.prepare("INSERT INTO graph_edges VALUES (?,?,?,?,?)").run(doc.id, "fact:a", "SUPPORTS", "{}", clock);
-  db.localDb.prepare("INSERT INTO rag_document_tombstones VALUES (?,?,?)").run("old-deleted", "old:path", clock);
+  const section = await db.get("SELECT * FROM sections");
+  const chunk = await db.get("SELECT * FROM micro_chunks");
+  await db.run("UPDATE micro_chunks SET vector = $1 WHERE id = $2", [Buffer.from(new Float32Array([0.1, 0.2, 0.3]).buffer), chunk.id]);
+  await db.run("INSERT INTO project_identities VALUES ($1,$2,$3,$4,$5)", ["git:example.com/project-one", "one", "example.com/project-one", clock, clock]);
+  await db.run("INSERT INTO project_aliases VALUES ($1,$2,$3,$4)", ["path:F:/one", "git:example.com/project-one", "path", clock]);
+  await db.run("INSERT INTO document_scopes VALUES ($1,$2,$3)", [doc.id, "git:example.com/project-one", clock]);
+  await db.run("INSERT INTO knowledge_links VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", ["link", "git:example.com/project-one", "durable project fact", doc.id, section.id, 1, 2, "SUPPORTS", null, clock]);
+  await db.run("INSERT INTO graph_edges (source_id, target_id, relation_type, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5)", [doc.id, "fact:a", "SUPPORTS", "{}", clock]);
+  await db.run("INSERT INTO rag_document_tombstones VALUES ($1,$2,$3)", ["old-deleted", "old:path", clock]);
 
-  const original = captureLocal(db, MEMORY_DIR, BLOBS_DIR, settings);
+  const original = await captureLocal(db, MEMORY_DIR, BLOBS_DIR, settings);
   const sent = await api.upload();
   assert.equal(sent.status, "uploaded");
   assert.equal(calls.filter(c => c.sql.startsWith("INSERT INTO memory_snapshots")).length, 1);
@@ -77,16 +76,15 @@ try {
   await rememberNote({ title: "Extra document", content: "Do not retain this when restoring the old complete state.", scope: "global", generateEmbeddings: false });
   let preview = await api.restore({ id: sent.snapshot.id, location: "cloud" });
   assert.equal(preview.status, "preview");
-  assert.equal(db.localDb.prepare("SELECT count(*) n FROM documents").get().n, 2, "preview is read only");
+  assert.equal((await db.get("SELECT count(*) n FROM documents")).n, 2, "preview is read only");
   await writeMemory("global", ["- [new] changed after preview"]);
   await assert.rejects(api.restore({ id: sent.snapshot.id, location: "cloud", confirmToken: preview.confirmToken }), /stale/);
   preview = await api.restore({ id: sent.snapshot.id, location: "cloud" });
-  db.localDb.exec("CREATE TABLE sync_queue(id INTEGER PRIMARY KEY, task_type TEXT); INSERT INTO sync_queue(task_type) VALUES ('delete_document')");
   const restored = await api.restore({ id: sent.snapshot.id, location: "cloud", confirmToken: preview.confirmToken });
   assert.equal(restored.status, "restored");
-  assert.equal(stateHash(captureLocal(db, MEMORY_DIR, BLOBS_DIR, settings)), stateHash(original), "exact Notebook, RAG, vectors, scopes, links and identities round-trip");
-  assert.equal(db.localDb.prepare("SELECT count(*) n FROM sync_queue").get().n, 0);
-  assert.equal(db.localDb.prepare("SELECT count(*) n FROM micro_chunks_fts WHERE micro_chunks_fts MATCH 'restoration'").get().n > 0, true);
+  assert.equal(stateHash(await captureLocal(db, MEMORY_DIR, BLOBS_DIR, settings)), stateHash(original), "exact Notebook, RAG, vectors, scopes, links and identities round-trip");
+  assert.ok(await db.get("SELECT value FROM sync_state WHERE key = 'snapshot_restore_id'"));
+  assert.equal((await db.get("SELECT count(*) n FROM micro_chunks WHERE fts_en @@ plainto_tsquery('english', 'restoration')")).n > 0, true);
   assert.equal(api.state().records.find(r => r.id === restored.backupId).pinned, 1);
   const resent = await api.upload(); assert.notEqual(resent.snapshot.id, sent.snapshot.id, "restore creates a new checkpoint");
 
@@ -158,7 +156,7 @@ try {
   const state = api.state(); const brokenRecord = await api.store(broken, state, { force: true });
   const beforeBroken = stateHash(await api.capture());
   const brokenPreview = await api.restore({ id: brokenRecord.id });
-  await assert.rejects(api.restore({ id: brokenRecord.id, confirmToken: brokenPreview.confirmToken }), /FOREIGN KEY|relational/);
+  await assert.rejects(api.restore({ id: brokenRecord.id, confirmToken: brokenPreview.confirmToken }), (err) => err?.code === '23503' || /FOREIGN KEY|relational/i.test(err?.message || ''));
   await api.recover(); assert.equal(stateHash(await api.capture()), beforeBroken, "failed restore keeps original state");
 
   // Recover a crash between filesystem mutation and SQLite commit.
@@ -234,7 +232,7 @@ try {
   assert.equal((await client.execute("SELECT count(*) n FROM notebooks")).rows[0].n, 1, "legacy cloud remains intact");
   console.log("Cloud ZIP snapshots: round-trip, quotas, scheduling, restore, migration, period cleanup and CLI PASS");
 } finally {
-  api?.close(); client.close(); closeDatabase();
+  await api?.close(); client.close(); await closeDatabase();
   try { fs.rmSync(temp, { recursive: true, force: true }); }
   catch (error) {
     if (process.platform !== "win32" || !["EPERM", "EBUSY"].includes(error.code)) throw error;

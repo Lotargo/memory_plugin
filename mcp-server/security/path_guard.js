@@ -1,5 +1,5 @@
 import { realpathSync, existsSync } from "node:fs";
-import { resolve, dirname, sep } from "node:path";
+import { resolve, dirname, basename, sep } from "node:path";
 import { getConfig } from "../config/config_manager.js";
 import { MEMORY_DIR } from "../memory.js";
 
@@ -49,10 +49,40 @@ export function getIngestAllowedRoots() {
   return [...new Set(roots.map((r) => realResolve(r)))];
 }
 
-// Guard against arbitrary file reads (~/.ssh/id_rsa, .env, /etc/passwd) reaching
-// the local RAG store and its later ZIP checkpoints.
+const SENSITIVE_MEMORY_FILES = new Set([
+  "config.json",
+  "pg-auth.json",
+  "pg-runtime.json",
+  "secrets.enc",
+  "auth.json",
+  ".snapshot.lock",
+  ".snapshot.lock.reclaim",
+  ".knowledge-journal.json",
+]);
+
+export function isBlockedInternalSecretPath(resolvedPath) {
+  const memRoot = realResolve(MEMORY_DIR);
+  const name = basename(resolvedPath).toLowerCase();
+  if (/^(pg-auth\.json|secrets\.enc|\.env(?:\..+)?)$/i.test(name)) {
+    return true;
+  }
+  if (!isWithin(resolvedPath, memRoot)) return false;
+  if (SENSITIVE_MEMORY_FILES.has(name)) return true;
+  for (const dirName of ["runtime", "pgdata", "web", "storage"]) {
+    if (isWithin(resolvedPath, resolve(memRoot, dirName))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Guard against arbitrary file reads (~/.ssh/id_rsa, .env, /etc/passwd) or
+// internal plugin secret/runtime files reaching RAG and its ZIP checkpoints.
 export function assertIngestPathAllowed(pathStr) {
   const resolved = realResolve(pathStr);
+  if (isBlockedInternalSecretPath(resolved)) {
+    throw new Error(`Ingestion blocked: '${pathStr}' points to a protected internal credential or runtime file.`);
+  }
   const config = getConfig();
   if (config.ingestAllowAnyPath === true) return resolved;
 

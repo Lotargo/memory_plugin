@@ -324,20 +324,28 @@ export async function evaluateSearchQualityComparison(db, {
     );
   }
 
-  const docMetaStmt = db.prepare(`
-    SELECT d.id, d.path, d.title,
-           (SELECT COALESCE(SUM(token_count), 0) FROM sections WHERE doc_id = d.id) as doc_tokens
-    FROM micro_chunks m
-    JOIN documents d ON m.doc_id = d.id
-    WHERE m.id = ?;
-  `);
+  const docMetaStmt = {
+    get: (chunkId) =>
+      db.get(
+        `SELECT d.id, d.path, d.title,
+                (SELECT COALESCE(SUM(token_count), 0) FROM sections WHERE doc_id = d.id) as doc_tokens
+         FROM micro_chunks m
+         JOIN documents d ON m.doc_id = d.id
+         WHERE m.id = $1`,
+        [chunkId]
+      ),
+  };
 
-  const targetTokensStmt = db.prepare(`
-    SELECT d.id, d.title, d.path,
-           (SELECT COALESCE(SUM(token_count), 0) FROM sections WHERE doc_id = d.id) as doc_tokens
-    FROM documents d
-    WHERE d.path LIKE ? OR d.id = ?;
-  `);
+  const targetTokensStmt = {
+    get: (pathPattern, docId) =>
+      db.get(
+        `SELECT d.id, d.title, d.path,
+                (SELECT COALESCE(SUM(token_count), 0) FROM sections WHERE doc_id = d.id) as doc_tokens
+         FROM documents d
+         WHERE d.path LIKE $1 OR d.id = $2`,
+        [pathPattern, docId]
+      ),
+  };
 
   const K = 5;
   const total = queryList.length;

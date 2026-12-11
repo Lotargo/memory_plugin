@@ -39,16 +39,16 @@ export async function resolveManageRagScopeKeys(action, scope, ctx = {}) {
   return visible.length > 1 ? [visible[visible.length - 1]] : visible;
 }
 
-export async function addDocumentScope(db, docId, scopeKey) {
-  return withSnapshotLock(MEMORY_DIR, () => addScopeLocked(db, docId, scopeKey));
+export async function addDocumentScope(dbOrTx, docId, scopeKey) {
+  if (dbOrTx?._client) return addScopeLocked(dbOrTx, docId, scopeKey);
+  return withSnapshotLock(MEMORY_DIR, () => addScopeLocked(dbOrTx, docId, scopeKey));
 }
-async function addScopeLocked(db, docId, scopeKey) {
+async function addScopeLocked(dbOrTx, docId, scopeKey) {
   const key = scopeKey || GLOBAL_KEY;
-  await db
-    .prepare(
-      "INSERT OR IGNORE INTO document_scopes (doc_id, scope_key, created_at) VALUES (?, ?, ?);"
-    )
-    .run(docId, key, Date.now());
+  await dbOrTx.run(
+    "INSERT INTO document_scopes (doc_id, scope_key, created_at) VALUES ($1, $2, $3) ON CONFLICT (doc_id, scope_key) DO NOTHING",
+    [docId, key, Date.now()]
+  );
   return key;
 }
 
@@ -57,23 +57,23 @@ export async function removeDocumentScopes(db, docId, scopeKeys, { deferFinalRem
 }
 async function removeScopesLocked(db, docId, scopeKeys, { deferFinalRemoval = false } = {}) {
   const keys = Array.isArray(scopeKeys) ? [...new Set(scopeKeys.filter(Boolean))] : [];
-  if (!keys.length) return {removedScopes:[],remainingScopes:0};
-  const {removalState,publishRemoval} = await import('./storage/knowledge_removal.js');
-  const {BLOBS_DIR} = await import('./db/database.js');
-  const state = removalState(db.localDb,docId,keys);
-  if (!state) return {removedScopes:[],remainingScopes:0};
-  if (!state.removedScopes.length) return {removedScopes:[],remainingScopes:state.scopes.length};
+  if (!keys.length) return { removedScopes: [], remainingScopes: 0 };
+  const { removalState, publishRemoval } = await import('./storage/knowledge_removal.js');
+  const { BLOBS_DIR } = await import('./db/database.js');
+  const state = await removalState(db, docId, keys);
+  if (!state) return { removedScopes: [], remainingScopes: 0 };
+  if (!state.removedScopes.length) return { removedScopes: [], remainingScopes: state.scopes.length };
   // Kept only for callers explicitly retaining the last scope until a purge.
-  if (deferFinalRemoval && state.purge) return {removedScopes:state.removedScopes,remainingScopes:0};
-  return publishRemoval(db,state,BLOBS_DIR);
+  if (deferFinalRemoval && state.purge) return { removedScopes: state.removedScopes, remainingScopes: 0 };
+  return publishRemoval(db, state, BLOBS_DIR);
 }
 
-export function scopeFilterSql(scopeKeys, column = "ds.scope_key") {
+export function scopeFilterSql(scopeKeys, column = "ds.scope_key", paramIndex = 1) {
   if (!Array.isArray(scopeKeys) || scopeKeys.length === 0) {
     return { clause: "", params: [] };
   }
   return {
-    clause: `${column} IN (${scopeKeys.map(() => "?").join(",")})`,
-    params: scopeKeys,
+    clause: `${column} = ANY($${paramIndex}::text[])`,
+    params: [scopeKeys],
   };
 }

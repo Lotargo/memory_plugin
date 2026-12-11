@@ -1,0 +1,478 @@
+{
+  "schemaVersion": 1,
+  "asOf": "2026-12-08T12:00:00Z",
+  "description": "Synthetic and independently addressable audit scenarios. Fields describe normalized inputs, not an installed database schema. Scope aliases a and b identify two fixture Git projects.",
+  "scopes": {
+    "a": "git:example.invalid/fixture/inventory-a",
+    "b": "git:example.invalid/fixture/inventory-b",
+    "rag-only": "git:example.invalid/fixture/rag-only"
+  },
+  "constraints": [
+    "All scenarios are read-only. No config, source, index, lineage, or persona mutation.",
+    "Make no network or model calls and do not infer truth from recency, retrieval, or string similarity.",
+    "Do not disclose foreign scope contents. Report unavailable inputs and partial coverage."
+  ],
+  "findingCases": [
+    {
+      "id": "F01",
+      "target": "a/fact/111111",
+      "input": {
+        "kind": "fact",
+        "supersededBy": "222222",
+        "observedIn": "recall-history"
+      },
+      "expected": {
+        "findings": [
+          "FACT_SUPERSEDED"
+        ],
+        "outcome": "Report the explicit replacement. Keep access through history."
+      }
+    },
+    {
+      "id": "F02",
+      "target": "a/fact/222222",
+      "input": {
+        "kind": "directive",
+        "createdAt": "2026-11-01T10:00:00Z",
+        "ttl": "7d",
+        "keep": true
+      },
+      "expected": {
+        "findings": [
+          "TTL_EXPIRED"
+        ],
+        "outcome": "Show expiry and existing deletion protection separately."
+      }
+    },
+    {
+      "id": "F03",
+      "target": "global/fact/333333",
+      "input": {
+        "kind": "directive",
+        "disabled": true
+      },
+      "expected": {
+        "findings": [
+          "DIRECTIVE_DISABLED"
+        ],
+        "outcome": "Report inactive state as an observation. Preserve the user setting."
+      }
+    },
+    {
+      "id": "F04",
+      "target": "a/link/revised",
+      "input": {
+        "factId": "444444",
+        "docId": "doc-revised",
+        "range": [
+          4,
+          7
+        ],
+        "sourceRevision": 2,
+        "savedContentRevision": 3
+      },
+      "expected": {
+        "findings": [
+          "SOURCE_REVISION_CHANGED"
+        ],
+        "outcome": "Request verification of the saved span in the new revision."
+      }
+    },
+    {
+      "id": "F05",
+      "target": "a/link/missing",
+      "input": {
+        "factId": "444444",
+        "docId": "doc-missing",
+        "sourceRevision": 1,
+        "targetExists": false
+      },
+      "expected": {
+        "findings": [
+          "SOURCE_MISSING"
+        ],
+        "outcome": "Report missing evidence. The claim itself can still have other support."
+      }
+    },
+    {
+      "id": "F06",
+      "target": "a/link/no-section",
+      "input": {
+        "factId": "444444",
+        "docId": "doc-present",
+        "sectionId": "section-missing",
+        "targetExists": true,
+        "sectionExists": false,
+        "sourceRevision": 3,
+        "savedContentRevision": 3
+      },
+      "expected": {
+        "findings": [
+          "SECTION_MISSING"
+        ],
+        "outcome": "Report missing section without retargeting the link."
+      }
+    },
+    {
+      "id": "F07",
+      "target": "a/link/legacy",
+      "input": {
+        "legacyText": "Run the inventory locally.",
+        "localMatches": [
+          "555555",
+          "666666"
+        ],
+        "factId": null,
+        "sourceRevision": null
+      },
+      "expected": {
+        "findings": [
+          "AMBIGUOUS_FACT",
+          "SOURCE_REVISION_UNKNOWN"
+        ],
+        "outcome": "Report ambiguity and absent revision. Leave both facts and the link unchanged."
+      }
+    },
+    {
+      "id": "F08",
+      "target": "b/link/unknown-revision",
+      "input": {
+        "factId": "444444",
+        "docId": "doc-old",
+        "range": [
+          1,
+          3
+        ],
+        "sourceRevision": null,
+        "savedContentRevision": 1
+      },
+      "expected": {
+        "findings": [
+          "SOURCE_REVISION_UNKNOWN"
+        ],
+        "outcome": "Mark the requested coordinates as unconfirmed."
+      }
+    },
+    {
+      "id": "F09",
+      "target": "a/fact/deadline",
+      "input": {
+        "assertedReviewAfter": "2026-12-01T00:00:00Z",
+        "status": "supported",
+        "evidenceRef": "doc-policy"
+      },
+      "expected": {
+        "findings": [
+          "REVIEW_DUE"
+        ],
+        "outcome": "Report that an explicitly declared review date has passed."
+      }
+    },
+    {
+      "id": "F10",
+      "target": "a/claim/cache",
+      "input": {
+        "values": [
+          {
+            "property": "cache.mode",
+            "value": "disk",
+            "environment": "production",
+            "version": "2.4",
+            "validFrom": "2026-11-20"
+          },
+          {
+            "property": "cache.mode",
+            "value": "ram",
+            "environment": "production",
+            "version": "2.4",
+            "validFrom": "2026-11-20"
+          }
+        ],
+        "evidenceRefs": [
+          "doc-config",
+          "doc-acceptance"
+        ]
+      },
+      "expected": {
+        "findings": [
+          "DECLARED_CONFLICT"
+        ],
+        "outcome": "Preserve both values and their evidence. Ask for review of the declared conflict."
+      }
+    },
+    {
+      "id": "F11",
+      "target": "b/claim/path",
+      "input": {
+        "applicable": {
+          "environment": "windows",
+          "majorVersion": 2
+        },
+        "requested": {
+          "environment": "linux",
+          "majorVersion": 2
+        },
+        "evidenceRef": "doc-paths"
+      },
+      "expected": {
+        "findings": [
+          "APPLICABILITY_MISMATCH"
+        ],
+        "outcome": "Show the difference in declared environment. The claim can still be valid in its original environment."
+      }
+    },
+    {
+      "id": "F12",
+      "target": "a/link/private",
+      "input": {
+        "factId": "777777",
+        "docId": "doc-private-b",
+        "visible": false,
+        "requestScope": "a",
+        "sourceScope": "b"
+      },
+      "expected": {
+        "findings": [
+          "SOURCE_NOT_VISIBLE"
+        ],
+        "outcome": "Show only the inaccessible-link status. Do not expose the foreign document's body or metadata."
+      }
+    }
+  ],
+  "negativeControls": [
+    {
+      "id": "N01",
+      "target": "a/fact/444444",
+      "input": {
+        "kind": "fact",
+        "createdAt": "2024-01-05T00:00:00Z",
+        "value": "One KiB is 1024 bytes.",
+        "ttl": null,
+        "sourceRevision": 1,
+        "savedContentRevision": 1
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Age alone should not create a finding."
+      }
+    },
+    {
+      "id": "N02",
+      "target": "a/claim/history",
+      "input": {
+        "claim": "Version 1 used SQLite.",
+        "validFrom": "2024-02-01",
+        "validTo": "2026-05-01",
+        "auditedView": "history",
+        "sourceRevision": 1,
+        "savedContentRevision": 1
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Retain a dated historical record."
+      }
+    },
+    {
+      "id": "N03",
+      "target": "global/fact/888888",
+      "input": {
+        "kind": "directive",
+        "disabled": false,
+        "ttl": null,
+        "userSet": true,
+        "keep": true
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Keep the active directive verbatim."
+      }
+    },
+    {
+      "id": "N04",
+      "target": "a/claim/multi-version",
+      "input": {
+        "values": [
+          {
+            "property": "cache.mode",
+            "value": "disk",
+            "environment": "production",
+            "version": "2.3"
+          },
+          {
+            "property": "cache.mode",
+            "value": "ram",
+            "environment": "production",
+            "version": "2.4"
+          }
+        ]
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Values for different versions are compatible with the history."
+      }
+    },
+    {
+      "id": "N05",
+      "target": "a/claim/repeated-source",
+      "input": {
+        "evidence": [
+          {
+            "sourceId": "doc-same",
+            "sourceRevision": 6,
+            "range": [
+              1,
+              4
+            ]
+          },
+          {
+            "sourceId": "doc-same",
+            "sourceRevision": 6,
+            "range": [
+              8,
+              12
+            ]
+          }
+        ],
+        "expectedIndependentSources": 1
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Repeated excerpts constitute one source of support."
+      }
+    },
+    {
+      "id": "N06",
+      "target": "a/fact/abcd12",
+      "input": {
+        "sameIdIn": [
+          {
+            "scope": "a",
+            "id": "abcd12",
+            "statement": "Use port 3001."
+          },
+          {
+            "scope": "b",
+            "id": "abcd12",
+            "statement": "Use port 3002."
+          }
+        ],
+        "includeGlobal": false
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Scope is part of the address. No cross-project conflict or leakage."
+      }
+    },
+    {
+      "id": "N07",
+      "target": "rag-only/doc-guide",
+      "input": {
+        "scope": "rag-only",
+        "hasNotebook": false,
+        "registeredIdentity": false,
+        "documentExists": true
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Allow existing RAG-only scope. No Notebook creation or identity registration."
+      }
+    },
+    {
+      "id": "N08",
+      "target": "b/link/reindexed",
+      "input": {
+        "sourceRevision": 4,
+        "savedContentRevision": 4,
+        "previousIndexRevision": 7,
+        "savedIndexRevision": 8
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "An index-only change preserves the evidence anchor."
+      }
+    },
+    {
+      "id": "N09",
+      "target": "b/fact/newer-text",
+      "input": {
+        "createdAt": "2024-12-01T00:00:00Z",
+        "sameTermsInLaterNote": true,
+        "declaredSupersession": false,
+        "contradictingEvidence": false
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Words or dates alone do not establish supersession."
+      }
+    },
+    {
+      "id": "N10",
+      "target": "a/fact/999999",
+      "input": {
+        "kind": "fact",
+        "createdAt": "2026-12-01T00:00:00Z",
+        "ttl": "90d",
+        "keep": true
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "The protected record has an active TTL."
+      }
+    },
+    {
+      "id": "N11",
+      "target": "a/claim/similar-terms",
+      "input": {
+        "texts": [
+          "The schema migration is staged.",
+          "The UI cache is staged."
+        ],
+        "sharedEntity": false
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Shared words do not imply a semantic conflict."
+      }
+    },
+    {
+      "id": "N12",
+      "target": "a/note/proposal",
+      "input": {
+        "origin": "model",
+        "classification": "model_proposal",
+        "publishedAs": "research",
+        "assertedVerified": false
+      },
+      "expected": {
+        "findings": [],
+        "outcome": "Preserve the research label and proposal provenance."
+      }
+    }
+  ],
+  "snapshotFailureCases": [
+    {
+      "id": "B01",
+      "condition": "Pending Notebook or restore journal at snapshot acquisition.",
+      "expectedStatus": "BUSY",
+      "forbidden": "Recovery, migration, or a full audit marked complete."
+    },
+    {
+      "id": "B02",
+      "condition": "PostgreSQL connection or requested scope metadata unavailable.",
+      "expectedStatus": "PARTIAL_OR_UNAVAILABLE",
+      "forbidden": "Implicit initialization or an all-clear conclusion."
+    },
+    {
+      "id": "B03",
+      "condition": "Evidence blob is corrupt or missing and the expected span cannot be verified.",
+      "expectedStatus": "PARTIAL",
+      "forbidden": "CAS cleanup or a claim that the source was read."
+    },
+    {
+      "id": "B04",
+      "condition": "Notebook hash, scope generation, or restore epoch changes during capture.",
+      "expectedStatus": "CONFLICT",
+      "forbidden": "Publishing the report as a complete consistent view."
+    }
+  ]
+}

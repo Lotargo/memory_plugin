@@ -21,10 +21,10 @@ export async function getQuickStats() {
   let chunkCount = 0;
   try {
     const db = await getDatabase();
-    const docRow = await db.prepare("SELECT COUNT(*) as cnt FROM documents").get();
-    docCount = docRow ? docRow.cnt : 0;
-    const chunkRow = await db.prepare("SELECT COUNT(*) as cnt FROM micro_chunks").get();
-    chunkCount = chunkRow ? chunkRow.cnt : 0;
+    const docRow = await db.get("SELECT COUNT(*) as cnt FROM documents");
+    docCount = docRow ? Number(docRow.cnt) : 0;
+    const chunkRow = await db.get("SELECT COUNT(*) as cnt FROM micro_chunks");
+    chunkCount = chunkRow ? Number(chunkRow.cnt) : 0;
   } catch (e) {}
 
   let factCount = 0;

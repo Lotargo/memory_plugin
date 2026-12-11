@@ -67,11 +67,11 @@ try {
   assert.equal(modelJobStatus(job.operationId).state,'failed','durable receipt survives a transient Windows replacement lock');
   await assert.rejects(modelsRequest({action:'start',operation:'download',model:cached,type:'embedding',expectedVersion:'old'}),e=>e.code==='CONFLICT');
   const db=await getDatabase();await ingestDocument({path:'memory://note/models',title:'Models test',content:'# Test\n\nSaved knowledge.',projectScope:'global',generateEmbeddings:false});
-  const before=await db.prepare('SELECT id,vector FROM micro_chunks ORDER BY id').all();
+  const before=await db.all('SELECT id,vector FROM micro_chunks ORDER BY id');
   await assert.rejects(reindexEmbeddings({embedFn:async texts=>texts.map(()=>new Float32Array([1,0])),beforePublish(){throw new Error('configuration changed');}}));
-  assert.deepEqual(await db.prepare('SELECT id,vector FROM micro_chunks ORDER BY id').all(),before,'failed preparation never changes saved vectors');
+  assert.deepEqual(await db.all('SELECT id,vector FROM micro_chunks ORDER BY id'),before,'failed preparation never changes saved vectors');
   const progress=[];await reindexEmbeddings({model:cached,dimension:2,embedFn:async texts=>texts.map(()=>new Float32Array([1,0])),progressCallback:p=>progress.push(p)});
-  assert.ok(progress.at(-1).done>0);assert.equal((await db.prepare('SELECT vector FROM micro_chunks LIMIT 1').get()).vector.length,8);
+  assert.ok(progress.at(-1).done>0);assert.equal((await db.get('SELECT vector FROM micro_chunks LIMIT 1')).vector.length,8);
   const rp=await modelsRequest({action:'preview',operation:'reindex'});updateConfig({vectorDimension:3});
   await assert.rejects(request({operation:'reindex',previewToken:rp.previewToken}),e=>e.code==='CONFLICT');updateConfig({vectorDimension:0});
   // Real child control client, real target owner, no model download/inference.
@@ -92,10 +92,10 @@ try {
   assert.equal(modelJobStatus(job.operationId).state,'unconfirmed');writeCommandAck('late-command',{ok:true});assert.equal(modelJobStatus(job.operationId).state,'succeeded');
   // Real worker invalid cached model: strict local reindex fails without a
   // network request, fallback model or destructive cache repair.
-  const failedPreview=await modelsRequest({action:'preview',operation:'reindex'}),stable=await db.prepare('SELECT id,vector FROM micro_chunks ORDER BY id').all();
+  const failedPreview=await modelsRequest({action:'preview',operation:'reindex'}),stable=await db.all('SELECT id,vector FROM micro_chunks ORDER BY id');
   job=await request({operation:'reindex',previewToken:failedPreview.previewToken});
   for(let i=0;i<300 && ['queued','running'].includes(job.state);i++){await new Promise(resolve=>setTimeout(resolve,50));job=modelJobStatus(job.operationId);}
-  assert.equal(job.state,'failed');assert.deepEqual(await db.prepare('SELECT id,vector FROM micro_chunks ORDER BY id').all(),stable);assert.ok(fs.existsSync(dir));assert.ok(!fs.existsSync(join(MODELS_DIR,'Xenova','multilingual-e5-small')));
+  assert.equal(job.state,'failed');assert.deepEqual(await db.all('SELECT id,vector FROM micro_chunks ORDER BY id'),stable);assert.ok(fs.existsSync(dir));assert.ok(!fs.existsSync(join(MODELS_DIR,'Xenova','multilingual-e5-small')));
   writeRuntimeState(getModelRuntimeStatus());
   job=await request({operation:'unload',targetPid:process.pid});
   for(let i=0;i<400 && ['queued','running'].includes(job.state);i++){await new Promise(resolve=>setTimeout(resolve,50));job=modelJobStatus(job.operationId);}
@@ -111,6 +111,6 @@ try {
   console.log('MODEL ADMIN TESTS PASSED: offline reads, cache preview/conflict, targeted process control, real workers, progress/transaction rollback, auth/origin.');
 } finally {
   globalThis.fetch=nativeFetch;if(app)await app.close();for(const child of [owner,otherOwner].filter(Boolean)){child.kill();await new Promise(resolve=>child.exitCode!==null?resolve():child.once('exit',resolve));}
-  closeDatabase();
+  await closeDatabase();
   try{fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}catch(error){if(!['EPERM','EBUSY'].includes(error.code))throw error;console.log('Windows native file handles deferred fixture cleanup: '+root);}
 }

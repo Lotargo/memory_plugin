@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { readFile, writeFile, mkdir, unlink } from "node:fs/promises";
+import { readFile, mkdir, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { BLOBS_DIR } from "../db/database.js";
+import { atomicWrite } from "./snapshot_lock.js";
 
 export const MAX_UNPACKED_BYTES = 512 * 1024 * 1024;
 
@@ -33,12 +34,23 @@ export async function blobExists(hash, baseDir = BLOBS_DIR) {
   return existsSync(blobPath);
 }
 
+async function existingBlobMatches(blobPath, expectedHash) {
+  if (!existsSync(blobPath)) return false;
+  try {
+    const compressed = await readFile(blobPath);
+    const decompressed = safeGunzip(compressed);
+    return hashContent(decompressed) === expectedHash;
+  } catch {
+    return false;
+  }
+}
+
 export async function saveBlob(content, baseDir = BLOBS_DIR) {
   const buffer = typeof content === "string" ? Buffer.from(content, "utf-8") : content;
   const hash = hashContent(buffer);
   const blobPath = getBlobPath(hash, baseDir);
 
-  if (existsSync(blobPath)) {
+  if (await existingBlobMatches(blobPath, hash)) {
     return { hash, size: buffer.length, path: blobPath, deduplicated: true };
   }
 
@@ -48,7 +60,7 @@ export async function saveBlob(content, baseDir = BLOBS_DIR) {
   }
 
   const compressed = gzipSync(buffer);
-  await writeFile(blobPath, compressed);
+  atomicWrite(blobPath, compressed, { renameRetries: 10 });
 
   return { hash, size: buffer.length, path: blobPath, deduplicated: false };
 }
@@ -108,12 +120,12 @@ export async function saveBlobTransport(hash, gzipBase64, baseDir = BLOBS_DIR) {
   }
 
   const blobPath = getBlobPath(hash, baseDir);
-  if (existsSync(blobPath)) {
+  if (await existingBlobMatches(blobPath, hash)) {
     return { hash, size: decompressed.length, path: blobPath, deduplicated: true };
   }
   const parentDir = join(blobPath, "..");
   if (!existsSync(parentDir)) await mkdir(parentDir, { recursive: true });
-  await writeFile(blobPath, compressed);
+  atomicWrite(blobPath, compressed, { renameRetries: 10 });
   return { hash, size: decompressed.length, path: blobPath, deduplicated: false };
 }
 

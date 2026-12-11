@@ -1,6 +1,6 @@
 import { dateText, formatText, joinText, scopeText, setText, t } from './i18n.js';
 const $ = id => document.getElementById(id);
-const reasonLabels = { expired: t('m5'), superseded: t('m6'), disabled: t('m7'),
+const reasonLabels = { expired: t('m5'), superseded: t('m6'), retracted: t('reviewRetracted'), disabled: t('m7'),
   other_scope: t('m531'), client_scope: t('m532') };
 
 export function createPersonaPreview({ api, node, openDialog, scope, errorText, openRecord }) {

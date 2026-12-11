@@ -5,7 +5,7 @@ import { modelJobFile, saveModelJob, modelVersion } from '../services/model_serv
 import { getExtractor, getReranker, unloadModels, getModelStorageInfo, getModelRuntimeStatus } from './model_manager.js';
 import { sendModelCommand, waitForCommandAck, isProcessAlive } from './model_control.js';
 import { reindexEmbeddings } from '../ingest/pipeline.js';
-import { closeDatabase, getDatabase, DB_PATH } from '../db/database.js';
+import { closeDatabase, getDatabase } from '../db/database.js';
 
 const id=process.argv[2];
 // ONNX/import promises do not always own a referenced event-loop handle.
@@ -32,9 +32,23 @@ try {
     if(!loaded || actual.loadedModel!==job.model)throw new Error('Requested model not loaded.');
     job.result={model:job.model,type:job.type,cache:getModelStorageInfo(job.model),validated:true};
   } else if(job.operation==='reindex') {
-    const db=await getDatabase(),identity=fs.statSync(DB_PATH);
-    job.result=await reindexEmbeddings({customDb:db,model:job.config.embeddingModel,dimension:job.config.vectorDimension,progressCallback:progress,modelOptions:{localOnly:true,strict:true},
-      beforePublish(){const current=fs.statSync(DB_PATH);if(job.expectedVersion!==modelVersion() || current.ino!==identity.ino || current.dev!==identity.dev)throw Object.assign(new Error(),{code:'CONFLICT'});}});
+    const db = await getDatabase();
+    const readEpoch = async (exec) =>
+      (await exec.get("SELECT value FROM sync_state WHERE key = 'snapshot_restore_id'"))?.value || null;
+    const beforeEpoch = await readEpoch(db);
+    job.result = await reindexEmbeddings({
+      customDb: db,
+      model: job.config.embeddingModel,
+      dimension: job.config.vectorDimension,
+      progressCallback: progress,
+      modelOptions: { localOnly: true, strict: true },
+      async beforePublish(tx) {
+        const currentEpoch = await readEpoch(tx || db);
+        if (job.expectedVersion !== modelVersion() || currentEpoch !== beforeEpoch) {
+          throw Object.assign(new Error(), { code: 'CONFLICT' });
+        }
+      },
+    });
   } else {
     if(!isProcessAlive(job.targetPid))throw Object.assign(new Error(),{code:'UNAVAILABLE'});
     const timeout=job.operation==='load'?180000:15000;
@@ -52,5 +66,5 @@ try {
   job.state='failed';job.errorCode=error.code || 'MODEL_FAILED';
   job.error=error.code==='CONFLICT'?'Настройки изменились во время операции; результат не опубликован.':job.operation==='reindex'?'Переиндексация не завершена. При ошибке подготовки прежние векторы сохранены. Обновите состояние перед повтором.':job.operation==='download'?'Не удалось скачать и проверить выбранную модель. Частичный кэш сохранён; проверьте ID модели и сеть.':'Клиент не выполнил команду. Обновите его состояние и проверьте локальные журналы.';
 } finally {
-  try {await unloadModels('admin-job-finished');closeDatabase();if(job)saveModelJob(job);}finally{clearInterval(lifetime);}
+  try {await unloadModels('admin-job-finished');await closeDatabase().catch(() => {});if(job)saveModelJob(job);}finally{clearInterval(lifetime);}
 }

@@ -17,7 +17,7 @@ const nativeFetch=globalThis.fetch;let networkCalls=0;
 globalThis.fetch=async()=>{networkCalls++;throw new Error('Network forbidden in engine tests');};
 let app;
 try {
-  const f = await createKnowledgeFixture(), sql = f.db.localDb;
+  const f = await createKnowledgeFixture(), sql = f.db;
   await assert.rejects(content({ action:'read',scopeKey:f.a,docId:f.note }), e => e.code === 'MIGRATION_REQUIRED');
   await migrateKnowledge();
   const prepare = async (operation, fields, docId, overrides = {}) => {
@@ -27,22 +27,27 @@ try {
   };
   const apply = (job, confirmShared = false) => content({ action:'apply',scopeKey:f.a,operationId:job.operationId,previewToken:job.preview.previewToken,confirmShared });
   const job = await prepare('create-note',{title:'New Note',content:'# First\n\nOnlyoldterm lives here.',kind:'research',tags:['Design'],indexMode:'lexical'});
-  assert.equal(sql.prepare('SELECT 1 FROM documents WHERE id=?').get(job.preview.docId),undefined);
+  assert.equal(await sql.get('SELECT 1 FROM documents WHERE id = $1', [job.preview.docId]), undefined);
   const created = await apply(job), id = created.result.docId, original = await content({action:'read',scopeKey:f.a,docId:id});
   assert.equal(original.sourceType,'note'); assert.equal(original.kind,'research');
   const notePath = original.path;
-  const belongs = hit => sql.prepare('SELECT doc_id FROM micro_chunks WHERE id=?').get(hit.id)?.doc_id === id;
-  assert.ok((await bm25Search(f.db,'Onlyoldterm',20,[f.a])).some(belongs));
+  const anyBelongs = async hits => {
+    for (const hit of hits) {
+      if ((await sql.get('SELECT doc_id FROM micro_chunks WHERE id = $1', [hit.id]))?.doc_id === id) return true;
+    }
+    return false;
+  };
+  assert.ok(await anyBelongs(await bm25Search(f.db,'Onlyoldterm',20,[f.a])));
   const update = await prepare('update-note',{title:'Changed Note',content:'# Updated\n\nOnlynewterm replaces previous text.',indexMode:'lexical'},id);
   assert.equal((await content({action:'read',scopeKey:f.a,docId:id})).content,original.content);
   await apply(update);
   const updated = await content({action:'read',scopeKey:f.a,docId:id});
   assert.equal(updated.path,notePath); assert.equal(updated.kind,'research'); assert.deepEqual(updated.tags,['design']);
-  assert.equal((await bm25Search(f.db,'Onlyoldterm',20,[f.a])).filter(belongs).length,0);
-  assert.ok((await bm25Search(f.db,'Onlynewterm',20,[f.a])).some(belongs));
-  const metadata = await prepare('metadata',{tags:['Kept']},id), indexRevision = sql.prepare('SELECT index_revision FROM documents WHERE id=?').get(id).index_revision;
+  assert.equal(await anyBelongs(await bm25Search(f.db,'Onlyoldterm',20,[f.a])),false);
+  assert.ok(await anyBelongs(await bm25Search(f.db,'Onlynewterm',20,[f.a])));
+  const metadata = await prepare('metadata',{tags:['Kept']},id), indexRevision = (await sql.get('SELECT index_revision FROM documents WHERE id = $1', [id])).index_revision;
   assert.equal(metadata.preview.rebuildIndex,false); await apply(metadata);
-  assert.equal(sql.prepare('SELECT index_revision FROM documents WHERE id=?').get(id).index_revision,indexRevision);
+  assert.equal((await sql.get('SELECT index_revision FROM documents WHERE id = $1', [id])).index_revision,indexRevision);
   const stale = await prepare('metadata',{tags:['Stale']},id);
   await apply(await prepare('metadata',{tags:['Fresh']},id));
   await assert.rejects(apply(stale),e=>e.code==='CONFLICT');
@@ -70,11 +75,11 @@ try {
   assert.equal(dense.state,'ready',JSON.stringify(dense)); await apply(dense);
   let doc = await inspectKnowledge({action:'read',scopeKey:f.a,docId:id});
   assert.equal(doc.index.state,'dense'); assert.notEqual(doc.index.model,'UNKNOWN');
-  const metaRow = sql.prepare('SELECT metadata_json FROM documents WHERE id=?').get(id), parsed = JSON.parse(metaRow.metadata_json);
-  parsed.embedding_provenance.model='another-model'; sql.prepare('UPDATE documents SET metadata_json=? WHERE id=?').run(JSON.stringify(parsed),id);
+  const metaRow = await sql.get('SELECT metadata_json FROM documents WHERE id = $1', [id]), parsed = JSON.parse(metaRow.metadata_json);
+  parsed.embedding_provenance.model='another-model'; await sql.run('UPDATE documents SET metadata_json = $1 WHERE id = $2', [JSON.stringify(parsed), id]);
   assert.equal((await vectorSearch(f.db,new Float32Array([1,0]),20,-1,[f.a])).filter(hit=>hit.doc_id===id).length,0);
   await apply(await prepare('update-note',{content:'# Lexical\n\nLexicalcontentterm',indexMode:'lexical'},id));
-  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM micro_chunks WHERE doc_id=? AND length(vector)>0').get(id).n,0);
+  assert.equal(Number((await sql.get('SELECT COUNT(*) AS n FROM micro_chunks WHERE doc_id = $1 AND octet_length(vector) > 0', [id])).n), 0);
   assert.equal((await inspectKnowledge({action:'read',scopeKey:f.a,docId:id})).index.state,'lexical-only');
   const file = join(process.env.MEMORY_DIR,'source.md'); fs.writeFileSync(file,'# File\n\nFileoldterm');
   const fileJob = await prepare('ingest-source',{title:'File',sourceType:'file',path:file,indexMode:'lexical'}); const fileId=(await apply(fileJob)).result.docId;
@@ -131,9 +136,9 @@ try {
   const { exportSnapshot,importSnapshot }=await import('../../mcp-server/admin/snapshot.js'),{getDatabase}=await import('../../mcp-server/db/database.js');
   const exported=await exportSnapshot({customDb:f.db});const custom=await getDatabase(join(root,'roundtrip.sqlite'),'only-local');
   try{await importSnapshot({customDb:custom,customBlobDir:join(root,'roundtrip-blobs'),snapshotPathOrData:exported.snapshot});
-    assert.equal(custom.localDb.prepare('SELECT status FROM knowledge_links WHERE id=?').get(sectionLink.linkId).status,'orphaned');
-    assert.equal(JSON.parse(custom.localDb.prepare('SELECT metadata_json FROM documents WHERE id=?').get(id).metadata_json).index_state,'lexical-only');
-  }finally{custom.close();}
+    assert.equal((await custom.get('SELECT status FROM knowledge_links WHERE id = $1', [sectionLink.linkId])).status,'orphaned');
+    assert.equal(JSON.parse((await custom.get('SELECT metadata_json FROM documents WHERE id = $1', [id])).metadata_json).index_state,'lexical-only');
+  }finally{await custom.close();}
   assert.equal(networkCalls,0);globalThis.fetch=nativeFetch;
   const { startDashboard } = await import('../../mcp-server/dashboard/server.js'); app=await startDashboard();
   const headers={Authorization:`Bearer ${new URL(app.url).hash.slice(1)}`,Origin:app.origin,'Content-Type':'application/json'};
@@ -141,4 +146,4 @@ try {
   assert.equal((await fetch(`${app.origin}/api/knowledge-content`,{method:'POST',headers:{...headers,Origin:'https://evil.example'},body:'{}'})).status,403);
   assert.equal((await fetch(`${app.origin}/api/knowledge-content?action=read&scopeKey=${encodeURIComponent(f.a)}&docId=${id}`,{headers})).status,200);
   console.log('Knowledge K3 PASS: stable Note identity, fresh retrieval, metadata/index revisions, scoped/shared/stale previews, failed embeddings, provenance/model isolation, lexical clearing, file/mock URL refresh and SSRF, orphaned sections/snapshot, live cancellation, process-exit receipt recovery, CLI/MCP/both OpenCode/HTTP, offline reads.');
-} finally {globalThis.fetch=nativeFetch; if(app)await app.close(); closeDatabase(); fs.rmSync(root,{recursive:true,force:true,maxRetries:5}); }
+} finally {globalThis.fetch=nativeFetch; if(app)await app.close(); await closeDatabase(); if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});} fs.rmSync(root,{recursive:true,force:true,maxRetries:5}); }

@@ -1,6 +1,7 @@
 import {knowledgeRemovalRequest} from '../tools/core/knowledge_removal_core.js';
 import http from "node:http";
 import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
+import { safeJsonStringify } from "../db/pg_database.js";
 import { readFile } from "node:fs/promises";
 import { notebookOverview, readNotebook, readNotebookCollection, mutateNotebook, previewNotebookPersona } from "../services/notebook_service.js";
 import { assertWebPort, parseWebCommand, WEB_USAGE } from "./options.js";
@@ -9,6 +10,7 @@ import { inspectKnowledge } from "../services/knowledge_service.js";
 import { browserAsset } from './vendor.js';
 import { webBuildId } from './runtime.js';
 import { knowledgeLinksRequest } from '../tools/core/knowledge_links_core.js';
+import { knowledgeReviewRequest } from '../tools/core/knowledge_review_core.js';
 import { knowledgeContentRequest } from '../tools/core/knowledge_content_core.js';
 import { projectRequest } from '../services/project_service.js';
 import { settingsRequest, snapshotRequest } from '../services/settings_service.js';
@@ -45,6 +47,7 @@ assets.set('/notebook_filters.js', ['notebook_filters.js', 'text/javascript; cha
 assets.set('/links.js', ['links.js', 'text/javascript; charset=utf-8']);
 assets.set('/knowledge_removal.js',['knowledge_removal.js','text/javascript; charset=utf-8']);
 assets.set('/knowledge_editor.js', ['knowledge_editor.js', 'text/javascript; charset=utf-8']);
+assets.set('/knowledge_review.js', ['knowledge_review.js', 'text/javascript; charset=utf-8']);
 assets.set('/projects.js', ['projects.js', 'text/javascript; charset=utf-8']);
 assets.set('/project_picker.js', ['project_picker.js', 'text/javascript; charset=utf-8']);
 assets.set('/settings.js', ['settings.js', 'text/javascript; charset=utf-8']);
@@ -70,7 +73,7 @@ export async function startDashboard({ port = 0, token = randomBytes(32).toStrin
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
-    const json = (status, body) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); };
+    const json = (status, body) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }); res.end(safeJsonStringify(body)); };
     try {
       if (req.headers.host !== new URL(origin).host || (req.headers.origin && req.headers.origin !== origin) || req.headers["sec-fetch-site"] === "cross-site") {
         return json(403, { error: "Local origin required." });
@@ -180,7 +183,7 @@ export async function startDashboard({ port = 0, token = randomBytes(32).toStrin
         if (Object.keys(input).some(key => !['key', 'client'].includes(key)) || [...url.searchParams.keys()].some(key => url.searchParams.getAll(key).length > 1)) return json(400, { code: 'INVALID', error: 'Unknown or repeated persona parameter.' });
         return json(200, await previewNotebookPersona(input));
       }
-      if (req.method === "POST" && ['/api/clients', '/api/uninstall', '/api/diagnostics', '/api/rag-maintenance', '/api/maintenance', '/api/prompts', '/api/directive-transfer', '/api/notebook', '/api/knowledge-links','/api/knowledge-content','/api/knowledge-removal','/api/projects','/api/settings','/api/snapshots','/api/models'].includes(url.pathname)) {
+      if (req.method === "POST" && ['/api/clients', '/api/uninstall', '/api/diagnostics', '/api/rag-maintenance', '/api/maintenance', '/api/prompts', '/api/directive-transfer', '/api/notebook', '/api/knowledge-links','/api/knowledge-content','/api/knowledge-removal','/api/knowledge-review','/api/projects','/api/settings','/api/snapshots','/api/models'].includes(url.pathname)) {
         if (req.headers.origin !== origin || req.headers["content-type"] !== "application/json") return json(403, { error: "Same-origin JSON required." });
         let size = 0;
         const chunks = [];
@@ -199,6 +202,7 @@ export async function startDashboard({ port = 0, token = randomBytes(32).toStrin
         if (url.pathname === '/api/uninstall') return json(200, await uninstallRequest(input));
         if (url.pathname === '/api/prompts') return json(200, await promptRequest(input));
         if (url.pathname === '/api/directive-transfer') return json(200, await directiveTransferRequest(input));
+        if (url.pathname === '/api/knowledge-review') return json(200, await knowledgeReviewRequest(input, 'dashboard'));
         if(url.pathname==='/api/models')return json(200,await modelsRequest(input));
         if (url.pathname === '/api/settings' || url.pathname === '/api/snapshots') {
           try { return json(200,await (url.pathname === '/api/settings' ? settingsRequest(input) : snapshotRequest(input))); }

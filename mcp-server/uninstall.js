@@ -130,7 +130,7 @@ Options:
   --antigravity         Only remove Antigravity MCP entry
   --gemini              Only remove Gemini CLI MCP entry
   (no flag)             Remove from all detected clients
-  --purge               Also delete local data (MEMORY_DIR, memory-agent prompt state, blobs, SQLite)
+  --purge               Also delete local data (MEMORY_DIR, memory-agent prompt state, blobs, pgdata)
                         Without --purge, Notebook facts / RAG / models are kept on disk.
                         Unsafe broad targets are rejected even with --yes.
   --purge-cache         Also delete only this plugin's OpenCode package-cache directories
@@ -282,6 +282,7 @@ export async function runUninstall(rawArgs = process.argv.slice(2)) {
   // Client-scoped removal must not stop a panel shared by other clients.
   const { integrationStatus } = await import('./plugin_integration.js');
   const marketplaceActive = (await Promise.all(['codex', 'claude'].map(c => integrationStatus(c)))).some(s => s.pluginEnabled);
+  let pgStopFailed = false;
   if ((!opts.hasSpecificFlag && !marketplaceActive) || opts.purge) {
     try {
       const { removeWebRuntime } = await import('./dashboard/runtime.js');
@@ -293,6 +294,33 @@ export async function runUninstall(rawArgs = process.argv.slice(2)) {
     } catch (error) {
       console.log(`  [FAIL] Memory panel: ${error.message}`); failureCount++;
       if (opts.purge && !dry) { process.exitCode = 1; return { ok: false, removedCount, skippedCount, failureCount }; }
+    }
+    try {
+      const { MEMORY_DIR } = await import("./memory.js");
+      const { getPgRuntimeStatus, stopPgRuntime } = await import("./db/pg_runtime.js");
+      const pgStatus = await getPgRuntimeStatus({ memoryDir: MEMORY_DIR });
+      const hasPid = existsSync(join(MEMORY_DIR, "pgdata", "postmaster.pid"));
+      const hasRuntimeState = existsSync(join(MEMORY_DIR, "runtime", "pg-runtime.json"));
+      if (hasPid || hasRuntimeState || (!pgStatus.externalConfigured && pgStatus.running)) {
+        if (dry) {
+          console.log(`  ${tag} PostgreSQL runtime: would stop managed cluster`);
+        } else {
+          const { closeDatabase } = await import("./db/database.js");
+          await closeDatabase().catch(() => {});
+          const pgRes = await stopPgRuntime({ memoryDir: MEMORY_DIR });
+          if (pgRes?.stopped) {
+            console.log(`  [OK] PostgreSQL runtime: stopped managed cluster`);
+          } else if (pgStatus.running) {
+            pgStopFailed = true;
+            console.log(`  [FAIL] PostgreSQL runtime stop: managed cluster shutdown was not confirmed.`);
+            failureCount++;
+          }
+        }
+      }
+    } catch (error) {
+      pgStopFailed = true;
+      console.log(`  [FAIL] PostgreSQL runtime stop: ${error.message}`);
+      failureCount++;
     }
   }
 
@@ -419,6 +447,28 @@ export async function runUninstall(rawArgs = process.argv.slice(2)) {
       if (!didGlobal) {
         console.log(`  [SKIP] Antigravity (global): mcpServers.memory-agent not found in ${geminiConfigFile}`);
         skippedCount++;
+      }
+
+      const agyHookPluginDir = join(clientPaths.antigravityConfigDir, "plugins", "memory-agent");
+      if (existsSync(agyHookPluginDir)) {
+        if (!dry) {
+          const { rm } = await import("fs/promises");
+          await rm(agyHookPluginDir, { recursive: true, force: true });
+        }
+        console.log(`  ${tag} Antigravity: removed memory-agent hook plugin at ${agyHookPluginDir}${dry ? " (would remove)" : ""}`);
+        removedCount++;
+      }
+      const hooksFile = join(clientPaths.antigravityConfigDir, "hooks.json");
+      if (existsSync(hooksFile)) {
+        const hooksConfig = await readJsonConfig(hooksFile);
+        if (hooksConfig["memory-agent"]) {
+          if (!dry) {
+            delete hooksConfig["memory-agent"];
+            await writeFile(hooksFile, JSON.stringify(hooksConfig, null, 2) + "\n", "utf-8");
+          }
+          console.log(`  ${tag} Antigravity: removed memory-agent hook from ${hooksFile}${dry ? " (would remove)" : ""}`);
+          removedCount++;
+        }
       }
 
       // local .agents/mcp_config.json
@@ -640,6 +690,11 @@ export async function runUninstall(rawArgs = process.argv.slice(2)) {
   // 8. Data purge
   if (opts.purge) {
     for (const d of purgeDirs) {
+      if (pgStopFailed) {
+        console.log(`  [FAIL] Purge skipped for ${d.label}: PostgreSQL shutdown was not verified.`);
+        failureCount++;
+        continue;
+      }
       if (existsSync(d.path)) {
         if (!dry) {
           try {

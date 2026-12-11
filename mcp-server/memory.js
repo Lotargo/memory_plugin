@@ -118,17 +118,22 @@ export function parseMeta(content) {
   return { key: m ? m[1].trim() : null };
 }
 
-export async function readMemory(key) {
+export async function readMemory(key, { readOnly = false } = {}) {
   if (!key) return [];
-  if (existsSync(join(MEMORY_DIR, '.knowledge-journal.json'))) return withSnapshotLock(MEMORY_DIR, () => readMemory(key));
-  const { getConfig, assertLocalMemoryReady } = await import("./config/config_manager.js");
-  const config = getConfig();
+  const pendingJournal = join(MEMORY_DIR, ".knowledge-journal.json");
+  if (existsSync(pendingJournal)) {
+    if (readOnly) return [];
+    return withSnapshotLock(MEMORY_DIR, () => readMemory(key));
+  }
+  const { getConfig, readConfig, assertLocalMemoryReady } = await import("./config/config_manager.js");
+  const config = readOnly ? readConfig() : getConfig();
   assertLocalMemoryReady(config);
 
   const fp = memoryPath(key);
   // Local working modes read directly from disk without cloud access.
   if (existsSync(fp)) {
     const content = await readFile(fp, "utf-8");
+    if (readOnly && existsSync(pendingJournal)) return [];
     return observed(content.split("\n").filter((l) => l.startsWith("- [")));
   }
   return observed([]);

@@ -13,10 +13,11 @@ import { randomUUID } from 'node:crypto';
 //   keep         "1" = protected fact: forget refuses to delete without force
 //   supersedes   id (or number/text) this fact replaces
 //   supersededBy id of the fact that replaced this one
+//   retracted   "1" = withdrawn through an explicit knowledge review
 //   tags         comma-separated free-form tags for recall filtering
 //   kind         "fact" = descriptive context, "directive" = active personalization/working instruction
 
-const META_KEYS = ["id", "ttl", "keep", "supersededBy", "supersedes", "tags", "inject", "kind", "disabled"];
+const META_KEYS = ["id", "ttl", "keep", "supersededBy", "supersedes", "tags", "inject", "kind", "disabled", "retracted"];
 
 const LEGACY_DIRECTIVE_TAGS = new Set([
   "persona",
@@ -147,6 +148,10 @@ export function isSuperseded(line) {
   return Boolean(factMeta(line).supersededBy);
 }
 
+export function isRetractedFact(line) {
+  return factMeta(line).retracted === "1";
+}
+
 // Disabled remains a directive in storage, but is excluded from active context.
 export function isDisabledFact(line) {
   return factMeta(line).disabled === "1";
@@ -204,6 +209,7 @@ export function metaBadges(factLine, now = Date.now()) {
   if (isExpiredLine(factLine, now)) badges.push("EXPIRED");
   if (isKeepFact(factLine)) badges.push("KEEP");
   if (isSuperseded(factLine)) badges.push("SUPERSEDED");
+  if (isRetractedFact(factLine)) badges.push("RETRACTED");
   if (isDirectiveFact(factLine)) badges.push("DIRECTIVE");
   if (isDisabledFact(factLine)) badges.push("DISABLED");
   return badges;

@@ -14,7 +14,7 @@ import { handleWebAction } from "./cli/handlers/web_actions.js";
 export async function runCli() {
   const cliArgs = process.argv.slice(2);
 
-  if (["snapshots", "web", "dashboard", "knowledge", "notebook", "prompts", "maintenance", "marketplace"].includes(cliArgs[0])) {
+  if (["snapshots", "web", "dashboard", "knowledge", "notebook", "prompts", "maintenance", "marketplace", "pg"].includes(cliArgs[0])) {
     await handleDirectCommands(cliArgs);
     return;
   }
@@ -50,6 +50,8 @@ Usage:
   memory-cli uninstall [--purge] [--purge-cache] [--dry-run] [--yes] [--opencode|--claude|--codex|--gemini|--antigravity]
   memory-cli doctor --codex
   memory-cli snapshots help          Full ZIP checkpoints, arbitrary hour schedule, restore/delete
+  memory-cli pg status|init|start|stop|migrate-sqlite [--json]
+                                     Manage local PostgreSQL runtime & legacy SQLite import
   memory-cli knowledge help          Scoped local knowledge, raw text and chunk inspection (JSON)
   memory-cli notebook help           Scoped Notebook read and reviewed directive transfer (JSON)
   memory-cli marketplace help        Local plugin build, install, channel switch and status
@@ -263,7 +265,7 @@ async function showCategorySubmenu(category, config, stats, initialIndex = 0) {
           label: "[RAG DOCS] Layer 2 RAG Base",
           badge: stats.unavailable ? "Migration required" : `${stats.docCount} Docs / ${stats.chunkCount} Chunks`,
           value: "rag_docs",
-          info: "Inspect ingested Markdown/code docs & delete chunks from SQLite",
+          info: "Inspect ingested Markdown/code docs & delete chunks from PostgreSQL",
         },
         {
           label: "[REINDEX] Re-Embed Documents with Current Model",

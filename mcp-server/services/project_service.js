@@ -6,6 +6,7 @@ import { join, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
 import { MEMORY_DIR, canonicalPath, memoryFileName, listProjectStores, extractFacts, buildMemoryContent } from '../memory.js';
 import { getDatabase, BLOBS_DIR } from '../db/database.js';
+import { safeJsonStringify } from '../db/pg_database.js';
 import { resolveProjectIdentity, bustIdentityCache, normalizeRemoteUrl } from '../identity.js';
 import { factBody, factMeta, withMeta, parseFactEntry } from '../fact_format.js';
 import { assertLocalMemoryReady, getConfig } from '../config/config_manager.js';
@@ -14,13 +15,25 @@ import { commitKnowledge } from '../storage/knowledge_recovery.js';
 import { createKnowledgeSchema, rebuildLinkProjections } from '../storage/knowledge_schema.js';
 import { serviceError } from './notebook_service.js';
 
-const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const hash = value => createHash('sha256').update(safeJsonStringify(value)).digest('hex');
 const failure = (code, text) => { throw serviceError(code, text); };
 const textKey = line => factBody(line).toLowerCase().trim();
 const withoutId = line => withMeta(line, { id:null });
-function sqlStamp(sql) {
-  return hash(['project_identities','project_aliases','documents','document_scopes','knowledge_links','graph_edges','sync_state'].map(table =>
-    sql.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
+const STAMP_TABLES = [
+  ['project_identities', 'key'],
+  ['project_aliases', 'alias'],
+  ['documents', 'id'],
+  ['document_scopes', 'doc_id, scope_key'],
+  ['knowledge_links', 'id'],
+  ['graph_edges', 'source_id, target_id, relation_type'],
+  ['sync_state', 'key'],
+];
+async function sqlStamp(dbOrTx) {
+  const snapshots = [];
+  for (const [table, orderBy] of STAMP_TABLES) {
+    snapshots.push(await dbOrTx.all(`SELECT * FROM ${table} ORDER BY ${orderBy}`));
+  }
+  return hash(snapshots);
 }
 
 async function gitAt(directory) {
@@ -35,19 +48,24 @@ function remoteKey(remote) {
   if (!value || /[\s\x00-\x1f<>]/.test(value) || !value.includes('/') || value.startsWith('/') || value.startsWith('local:')) failure('INVALID', 'Use a repository remote URL or an existing target project.');
   return `git:${value}`;
 }
-async function catalog(sql) {
-  const identities = sql.prepare('SELECT * FROM project_identities ORDER BY key').all();
-  const aliases = sql.prepare('SELECT * FROM project_aliases ORDER BY alias').all();
+async function catalog(dbOrTx) {
+  const identities = await dbOrTx.all('SELECT * FROM project_identities ORDER BY key');
+  const aliases = await dbOrTx.all('SELECT * FROM project_aliases ORDER BY alias');
   const stores = await listProjectStores();
-  const scopes = sql.prepare('SELECT DISTINCT scope_key FROM document_scopes ORDER BY scope_key').all();
+  const scopes = await dbOrTx.all('SELECT DISTINCT scope_key FROM document_scopes ORDER BY scope_key');
   const keys = [...new Set([...identities.map(i => i.key), ...stores.map(i => i.key), ...scopes.map(i => i.scope_key)])].filter(k => k !== 'global');
-  return { identities, aliases, stores, items: keys.map(key => {
+  const items = [];
+  for (const key of keys) {
     const identity = identities.find(i => i.key === key), matches = stores.filter(i => i.key === key);
-    return { key, name: identity?.name || matches[0]?.basename || key, primaryRemote: identity?.primary_remote || null,
+    const docCountRow = await dbOrTx.get('SELECT COUNT(*) AS n FROM document_scopes WHERE scope_key = $1', [key]);
+    items.push({
+      key, name: identity?.name || matches[0]?.basename || key, primaryRemote: identity?.primary_remote || null,
       legacy: !key.startsWith('git:'), aliases: aliases.filter(a => a.identity_key === key),
-      facts: matches.reduce((n, s) => n + s.count, 0), documents: sql.prepare('SELECT count(*) AS n FROM document_scopes WHERE scope_key=?').get(key).n,
-      unavailable: matches.length > 1 ? 'Multiple files claim this scope.' : null };
-  }) };
+      facts: matches.reduce((n, s) => n + s.count, 0), documents: Number(docCountRow?.n || 0),
+      unavailable: matches.length > 1 ? 'Multiple files claim this scope.' : null,
+    });
+  }
+  return { identities, aliases, stores, items };
 }
 function fileState(key, stores) {
   const matches = stores.filter(s => s.key === key);
@@ -95,8 +113,8 @@ function mergeFacts(source, target) {
   }
   return { entries, idMap, matches, conflicts, added, assignedIds };
 }
-async function prepare(sql, input) {
-  const data = await catalog(sql), operation = input.operation;
+async function prepare(dbOrTx, input) {
+  const data = await catalog(dbOrTx), operation = input.operation;
   if (!['link', 'unlink', 'relink', 'migrate', 'purge-identity'].includes(operation)) failure('INVALID', 'Unknown project operation.');
   let identity = null, sourceKey = input.sourceKey || null, targetKey = input.targetKey || null, aliases = [];
   if (operation === 'link') {
@@ -138,8 +156,8 @@ async function prepare(sql, input) {
   if (moving && source.file === target.file) failure('CONFLICT', 'Source and target resolve to the same Notebook filename.');
   if (target && data.stores.some(s => s.file === memoryFileName(targetKey) && s.key !== targetKey)) failure('CONFLICT', 'Canonical target filename is owned by a different project.');
   const merge = moving ? mergeFacts(source.entries, target.entries) : { entries: target?.entries || [], idMap: new Map(), matches: [], conflicts: [], added: 0, assignedIds: 0 };
-  const links = sourceKey ? sql.prepare('SELECT * FROM knowledge_links WHERE fact_key=? ORDER BY id').all(sourceKey) : [];
-  const scopes = sourceKey ? sql.prepare('SELECT * FROM document_scopes WHERE scope_key=? ORDER BY doc_id').all(sourceKey) : [];
+  const links = sourceKey ? await dbOrTx.all('SELECT * FROM knowledge_links WHERE fact_key = $1 ORDER BY id', [sourceKey]) : [];
+  const scopes = sourceKey ? await dbOrTx.all('SELECT * FROM document_scopes WHERE scope_key = $1 ORDER BY doc_id', [sourceKey]) : [];
   const linkMap = new Map();
   if (moving) for (const link of links) {
     const same = source.entries.map((line, index) => ({ line, index })).filter(({ line }) => link.fact_id ? factMeta(line).id === link.fact_id && factBody(line) === link.fact_text : factBody(line) === link.fact_text || parseFactEntry(line)?.text === link.fact_text);
@@ -153,12 +171,16 @@ async function prepare(sql, input) {
     if (previous && previous.identity_key !== targetKey && previous.identity_key !== sourceKey) merge.conflicts.push({ reason: 'alias-owned-by-other-project', alias: alias.alias, owner: previous.identity_key });
   }
   const docIds = [...new Set([...scopes.map(s => s.doc_id), ...(moving ? links.map(l => l.doc_id) : [])])];
-  const documents = docIds.map(id => sql.prepare('SELECT * FROM documents WHERE id=?').get(id));
-  const allScopes = docIds.flatMap(id => sql.prepare('SELECT * FROM document_scopes WHERE doc_id=? ORDER BY scope_key').all(id));
-  const epochs = sql.prepare("SELECT * FROM sync_state WHERE key IN ('snapshot_restore_id','knowledge_import_epoch') ORDER BY key").all();
-  const stamp=sqlStamp(sql);
-  const fingerprint = hash([operation, input.directory || null, sourceKey, targetKey, identity, aliases, source, target, data.identities, data.aliases, links, scopes, documents, allScopes, stamp,
-    sql.prepare('SELECT * FROM graph_edges ORDER BY source_id,target_id,relation_type').all(), epochs]);
+  const documents = [];
+  const allScopes = [];
+  for (const id of docIds) {
+    documents.push(await dbOrTx.get('SELECT * FROM documents WHERE id = $1', [id]));
+    allScopes.push(...await dbOrTx.all('SELECT * FROM document_scopes WHERE doc_id = $1 ORDER BY scope_key', [id]));
+  }
+  const epochs = await dbOrTx.all("SELECT * FROM sync_state WHERE key IN ('snapshot_restore_id', 'knowledge_import_epoch') ORDER BY key");
+  const stamp = await sqlStamp(dbOrTx);
+  const edges = await dbOrTx.all('SELECT * FROM graph_edges ORDER BY source_id, target_id, relation_type');
+  const fingerprint = hash([operation, input.directory || null, sourceKey, targetKey, identity, aliases, source, target, data.identities, data.aliases, links, scopes, documents, allScopes, stamp, edges, epochs]);
   const preview = { operation, sourceKey, targetKey, directory: input.directory || null, identity, aliases,
     counts: { sourceFacts: source?.entries.length || 0, targetFacts: target?.entries.length || 0, addedFacts: merge.added, duplicateFacts: merge.matches.length, assignedIds: merge.assignedIds,
       links: moving ? links.length : 0, documents: moving ? docIds.length : 0 },
@@ -178,14 +200,14 @@ export async function projectRequest(input = {}, { afterCommit } = {}) {
   const {CloudSnapshots}=await import('../admin/cloud_snapshots.js');
   const checkpoints=new CloudSnapshots();
   const work=()=>withSnapshotLock(MEMORY_DIR, async () => {
-    const db = await getDatabase(), sql = db.localDb;
-    if (input.action === 'list') return { items: (await catalog(sql)).items, observedAt: Date.now() };
+    const db = await getDatabase();
+    if (input.action === 'list') return { items: (await catalog(db)).items, observedAt: Date.now() };
     if (input.action === 'inspect') {
-      const identity = await gitAt(input.directory), data = await catalog(sql);
+      const identity = await gitAt(input.directory), data = await catalog(db);
       return { identity, aliases: data.aliases.filter(a => a.identity_key === identity.key), registered: data.identities.some(i => i.key === identity.key) };
     }
     if (!['preview', 'apply'].includes(input.action)) failure('INVALID', 'Unknown project action.');
-    const prepared = await prepare(sql, input), { preview, source, target, moving, merge, links, linkMap, docIds } = prepared;
+    const prepared = await prepare(db, input), { preview, source, target, moving, merge, links, linkMap, docIds } = prepared;
     if (input.action === 'preview') return preview;
     if (input.confirm !== true) failure('CONFIRMATION', 'Review and confirm the project preview.');
     if (!input.previewToken || input.previewToken !== preview.previewToken) failure('CONFLICT', 'Project preview is stale. Review it again.');
@@ -196,53 +218,80 @@ export async function projectRequest(input = {}, { afterCommit } = {}) {
     let checkpoint = null, backup = null;
     if (moving) {
       const { captureLocal } = await import('../admin/full_snapshot.js');
-      const payload = captureLocal(db, MEMORY_DIR, BLOBS_DIR, getConfig());
+      const payload = await captureLocal(db, MEMORY_DIR, BLOBS_DIR, getConfig());
       checkpoint = await checkpoints.store(payload, checkpoints.state(), { force: true, source: `project-before-${preview.operation}`, pinned: true });
       await checkpoints.load(checkpoint.id, 'local');
       backup = checkpoints.archivePath(checkpoint.id);
     }
-    const current = await prepare(sql, input);
+    const current = await prepare(db, input);
     if (current.preview.previewToken !== preview.previewToken) failure('CONFLICT', 'Project changed during backup preparation. Review a new preview.');
-    const files = moving ? [{ file: target.file, content: buildMemoryContent(preview.targetKey, merge.entries) }, ...(source.content !== null ? [{ file: source.file, content: null }] : [])] : [];
-    const publish = tx => {
-      if(sqlStamp(tx)!==prepared.stamp) failure('CONFLICT','Project data changed before publication.');
+    const moves = new Map([...merge.idMap].map(([id, targetId]) => [id, { targetScopeKey: preview.targetKey, targetId }]));
+    const files = moving ? [
+      { file: target.file, scopeKey: preview.targetKey, content: buildMemoryContent(preview.targetKey, merge.entries) },
+      ...(source.content !== null ? [{ file: source.file, scopeKey: preview.sourceKey, content: null, moves }] : []),
+    ] : [];
+    const publish = async (tx) => {
+      if ((await sqlStamp(tx)) !== prepared.stamp) failure('CONFLICT', 'Project data changed before publication.');
       // Recheck files synchronously inside the SQL transaction for external edits.
       for (const item of [source, target].filter(Boolean)) {
         const file = join(MEMORY_DIR, item.file), content = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
         if (content !== item.content) failure('CONFLICT', 'Notebook changed before publication.');
       }
-      if (moving) createKnowledgeSchema(tx);
-      if(preview.operation==='purge-identity') tx.prepare('DELETE FROM project_identities WHERE key=?').run(preview.sourceKey);
-      else if (preview.operation === 'unlink') tx.prepare('DELETE FROM project_aliases WHERE alias=? AND identity_key=?').run(preview.aliases[0].alias, preview.sourceKey);
+      if (moving) await createKnowledgeSchema(tx);
+      if (preview.operation === 'purge-identity') await tx.run('DELETE FROM project_identities WHERE key = $1', [preview.sourceKey]);
+      else if (preview.operation === 'unlink') await tx.run('DELETE FROM project_aliases WHERE alias = $1 AND identity_key = $2', [preview.aliases[0].alias, preview.sourceKey]);
       else {
         const existing = prepared.data.identities.find(i => i.key === preview.targetKey), identity = preview.identity;
-        tx.prepare(`INSERT INTO project_identities (key,name,primary_remote,created_at,updated_at) VALUES (?,?,?,?,?)
-          ON CONFLICT(key) DO UPDATE SET updated_at=excluded.updated_at`).run(preview.targetKey, existing?.name || identity.name, existing?.primary_remote || identity.primaryRemote || null, Date.now(), Date.now());
+        const now = Date.now();
+        await tx.run(
+          `INSERT INTO project_identities (key, name, primary_remote, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (key) DO UPDATE SET updated_at = EXCLUDED.updated_at`,
+          [preview.targetKey, existing?.name || identity.name, existing?.primary_remote || identity.primaryRemote || null, now, now]
+        );
         if (moving) {
-          for (const docId of docIds) tx.prepare('INSERT OR IGNORE INTO document_scopes (doc_id,scope_key,created_at) VALUES (?,?,?)').run(docId, preview.targetKey, Date.now());
-          tx.prepare('DELETE FROM document_scopes WHERE scope_key=?').run(preview.sourceKey);
-          for (const link of links) tx.prepare("UPDATE knowledge_links SET fact_key=?,fact_id=? WHERE id=?").run(preview.targetKey, linkMap.get(link.id), link.id);
+          for (const docId of docIds) {
+            await tx.run(
+              'INSERT INTO document_scopes (doc_id, scope_key, created_at) VALUES ($1, $2, $3) ON CONFLICT (doc_id, scope_key) DO NOTHING',
+              [docId, preview.targetKey, Date.now()]
+            );
+          }
+          await tx.run('DELETE FROM document_scopes WHERE scope_key = $1', [preview.sourceKey]);
+          for (const link of links) {
+            await tx.run('UPDATE knowledge_links SET fact_key = $1, fact_id = $2 WHERE id = $3', [preview.targetKey, linkMap.get(link.id), link.id]);
+          }
           // Remove legacy projections positively tied to these exact link IDs.
-          for (const edge of tx.prepare('SELECT * FROM graph_edges').all()) {
+          for (const edge of await tx.all('SELECT * FROM graph_edges')) {
             let meta; try { meta = JSON.parse(edge.metadata_json || '{}'); } catch { continue; }
             const link = links.find(l => l.id === meta.linkId);
             const endpoint = link && (link.start_line ? `${link.doc_id}:L${link.start_line}-${link.end_line || link.start_line}` : link.doc_id);
-            if (link && edge.source_id === `fact:${preview.sourceKey}:${link.fact_text.substring(0, 30)}` && edge.target_id === endpoint && edge.relation_type === link.relation_type) tx.prepare('DELETE FROM graph_edges WHERE source_id=? AND target_id=? AND relation_type=?').run(edge.source_id, edge.target_id, edge.relation_type);
+            if (link && edge.source_id === `fact:${preview.sourceKey}:${link.fact_text.substring(0, 30)}` && edge.target_id === endpoint && edge.relation_type === link.relation_type) {
+              await tx.run(
+                'DELETE FROM graph_edges WHERE source_id = $1 AND target_id = $2 AND relation_type = $3',
+                [edge.source_id, edge.target_id, edge.relation_type]
+              );
+            }
           }
-          tx.prepare('UPDATE project_aliases SET identity_key=? WHERE identity_key=?').run(preview.targetKey, preview.sourceKey);
-          tx.prepare('DELETE FROM project_identities WHERE key=?').run(preview.sourceKey);
-          rebuildLinkProjections(tx);
+          await tx.run('UPDATE project_aliases SET identity_key = $1 WHERE identity_key = $2', [preview.targetKey, preview.sourceKey]);
+          await tx.run('DELETE FROM project_identities WHERE key = $1', [preview.sourceKey]);
+          await rebuildLinkProjections(tx);
         }
-        if (preview.operation === 'link') for (const a of preview.aliases) tx.prepare(`INSERT INTO project_aliases (alias,identity_key,kind,created_at) VALUES (?,?,?,?)
-          ON CONFLICT(alias) DO UPDATE SET identity_key=excluded.identity_key,kind=excluded.kind`).run(a.alias, preview.targetKey, a.kind, Date.now());
+        if (preview.operation === 'link') {
+          for (const a of preview.aliases) {
+            await tx.run(
+              `INSERT INTO project_aliases (alias, identity_key, kind, created_at)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (alias) DO UPDATE SET identity_key = EXCLUDED.identity_key, kind = EXCLUDED.kind`,
+              [a.alias, preview.targetKey, a.kind, Date.now()]
+            );
+          }
+        }
       }
     };
     let operationId = null;
     if (moving) operationId = await commitKnowledge(MEMORY_DIR, db, files, publish, { afterCommit });
     else {
-      sql.exec('BEGIN IMMEDIATE');
-      try { publish(sql); sql.exec('COMMIT'); }
-      catch (error) { sql.exec('ROLLBACK'); throw error; }
+      await db.withTransaction(publish, { advisoryLockKey: 'memory_agent:project' });
       if (afterCommit) await afterCommit();
     }
     bustIdentityCache();

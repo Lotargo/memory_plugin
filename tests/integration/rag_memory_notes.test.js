@@ -127,7 +127,7 @@ export async function runRagMemoryNotesIntegrationTests() {
   assert.strictEqual(deleteResult.deleted, true);
   const globalFacts = await readMemory(GLOBAL_KEY);
   assert.ok(globalFacts.some((entry) => entry.includes(factText)), "deleting cold note must not delete hot Notebook fact");
-  const linksAfterDelete = await db.prepare("SELECT COUNT(*) AS cnt FROM knowledge_links WHERE doc_id = ?").get(note.docId);
+  const linksAfterDelete = await db.get("SELECT COUNT(*) AS cnt FROM knowledge_links WHERE doc_id = $1", [note.docId]);
   assert.strictEqual(Number(linksAfterDelete?.cnt || 0), 0, "note deletion removes only the document link projection");
 
   const deletedQuery = await hybridQuery({
@@ -192,15 +192,25 @@ export async function runRagMemoryNotesIntegrationTests() {
   assert.ok(opencodeIndex.includes(opencodeGlobalNote.docId));
   assert.ok(!opencodeIndex.includes("verifies the native package surface"));
 
-  closeDatabase();
-  rmSync(temp, { recursive: true, force: true });
+  await closeDatabase();
+  if (!process.env.MEMORY_PG_TEST_URL) {
+    const { stopPgRuntime } = await import("../../mcp-server/db/pg_runtime.js");
+    await stopPgRuntime({ memoryDir: process.env.MEMORY_DIR }).catch(() => {});
+  }
+  rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   console.log("✅ RAG MEMORY NOTES END-TO-END FLOW TESTS PASSED!");
 }
 
 if (process.argv[1] && process.argv[1].endsWith("rag_memory_notes.test.js")) {
-  runRagMemoryNotesIntegrationTests().catch((err) => {
-    try { closeDatabase(); } catch {}
-    try { rmSync(temp, { recursive: true, force: true }); } catch {}
+  runRagMemoryNotesIntegrationTests().catch(async (err) => {
+    try { await closeDatabase(); } catch {}
+    if (!process.env.MEMORY_PG_TEST_URL) {
+      try {
+        const { stopPgRuntime } = await import("../../mcp-server/db/pg_runtime.js");
+        await stopPgRuntime({ memoryDir: process.env.MEMORY_DIR }).catch(() => {});
+      } catch {}
+    }
+    try { rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
     console.error("❌ Test failed:", err);
     process.exit(1);
   });

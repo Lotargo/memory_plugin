@@ -34,10 +34,10 @@ async function ingestCorpus(db, blobDir) {
     if (global.gc) global.gc();
   }
 
-  const policyRow = await db.prepare(
+  const policyRow = await db.get(
     `SELECT COUNT(*) as cnt FROM micro_chunks WHERE retrieval_policy IN ('table_summary', 'code_signature')`
-  ).get();
-  const totalPolicy = policyRow?.cnt || 0;
+  );
+  const totalPolicy = Number(policyRow?.cnt || 0);
 
   return { totalSections, totalMicro, totalPolicy };
 }
@@ -105,10 +105,9 @@ async function main() {
   console.log(`\x1b[36m╰${line}╯\x1b[0m`);
 
   const TEST_DIR = join(tmpdir(), `memory_policy_bench_${Date.now()}`);
-  const TEST_DB_PATH = join(TEST_DIR, "bench_memory.sqlite");
   const TEST_BLOB_DIR = join(TEST_DIR, "blobs");
 
-  const db = await getDatabase(TEST_DB_PATH);
+  const db = await getDatabase(":memory:");
 
   console.log("\n[INGEST] Processing raw corpus...");
   const ingestMeta = await ingestCorpus(db, TEST_BLOB_DIR);
@@ -211,7 +210,7 @@ async function main() {
   }
 
   // Cleanup
-  try { db.close(); } catch {}
+  try { await db.close(); } catch {}
   if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true, force: true });
 }
 

@@ -250,6 +250,65 @@ export async function runUninstallTests() {
     });
     assert.notStrictEqual(unsafePurge.status, 0, "unsafe purge must fail closed");
     assert.strictEqual(await readFile(sentinel, "utf-8"), "safe\n");
+
+    // H4: external MEMORY_POSTGRES_URL must NOT suppress stopping a local managed cluster when local PID/runtime state exists.
+    const extPurgeMem = join(root, "ext-purge-mem");
+    await mkdir(join(extPurgeMem, "pgdata"), { recursive: true });
+    await mkdir(join(extPurgeMem, "runtime"), { recursive: true });
+    await writeFile(join(extPurgeMem, "pgdata", "postmaster.pid"), `999999\n${join(extPurgeMem, "pgdata")}\n1700000000\n54321\n`, "utf-8");
+    await writeFile(join(extPurgeMem, "runtime", "pg-runtime.json"), JSON.stringify({ pid: 999999, port: 54321 }), "utf-8");
+    const dryWithExt = runUninstall(["--purge", "--dry-run", "--opencode"], {
+      cwd: workspace,
+      env: { ...env, MEMORY_DIR: extPurgeMem, MEMORY_POSTGRES_URL: "postgres://ext:pw@127.0.0.1:5432/ext" },
+    });
+    assert.strictEqual(dryWithExt.status, 0, dryWithExt.stderr || dryWithExt.stdout);
+    assert.match(dryWithExt.stdout, /would stop managed cluster/);
+    const purgeWithExt = runUninstall(["--purge", "--yes", "--opencode"], {
+      cwd: workspace,
+      env: { ...env, MEMORY_DIR: extPurgeMem, MEMORY_POSTGRES_URL: "postgres://ext:pw@127.0.0.1:5432/ext" },
+    });
+    assert.strictEqual(purgeWithExt.status, 0, purgeWithExt.stderr || purgeWithExt.stdout);
+    assert.strictEqual(existsSync(extPurgeMem), false, "managed runtime artifacts must be stopped/cleaned and purged even with external URL configured");
+
+    // H4 (live managed PG): with external MEMORY_POSTGRES_URL configured, uninstall must stop a real running local cluster before purging,
+    // and refuse purge if a mismatched live postgres PID occupies postmaster.pid.
+    const { getPgBinaryStatus, resolvePgBinaryDir } = await import("../../mcp-server/db/pg_binary_manager.js");
+    const defaultBinDir = resolvePgBinaryDir();
+    if (getPgBinaryStatus(defaultBinDir).ready) {
+      const { ensurePgRunning, stopPgRuntime } = await import("../../mcp-server/db/pg_runtime.js");
+      const liveMem = join(root, "live-ext-purge-mem");
+      const liveCluster = await ensurePgRunning({ memoryDir: liveMem, binDir: defaultBinDir, ignoreExternal: true });
+      const badForeignMem = join(root, "live-foreign-pid-mem");
+      try {
+        await mkdir(join(badForeignMem, "pgdata"), { recursive: true });
+        await writeFile(
+          join(badForeignMem, "pgdata", "postmaster.pid"),
+          `${liveCluster.pid}\n${join(badForeignMem, "pgdata")}\n${liveCluster.startEpochSec || 1700000000}\n54321\n`,
+          "utf-8"
+        );
+        const failForeign = runUninstall(["--purge", "--yes", "--opencode"], {
+          cwd: workspace,
+          env: { ...env, MEMORY_DIR: badForeignMem, MEMORY_PG_BIN_DIR: defaultBinDir },
+        });
+        assert.notStrictEqual(failForeign.status, 0, "purge must fail when postmaster.pid points to a live mismatched postgres process");
+        assert.strictEqual(existsSync(badForeignMem), true, "failed purge must keep badForeignMem intact");
+
+        const livePurge = runUninstall(["--purge", "--yes", "--opencode"], {
+          cwd: workspace,
+          env: {
+            ...env,
+            MEMORY_DIR: liveMem,
+            MEMORY_PG_BIN_DIR: defaultBinDir,
+            MEMORY_POSTGRES_URL: "postgres://ext:pw@127.0.0.1:5432/ext",
+          },
+        });
+        assert.strictEqual(livePurge.status, 0, livePurge.stderr || livePurge.stdout);
+        assert.match(livePurge.stdout, /stopped managed cluster/);
+        assert.strictEqual(existsSync(liveMem), false, "live local cluster must be cleanly stopped and purged even with external URL configured");
+      } finally {
+        await stopPgRuntime({ memoryDir: liveMem, binDir: defaultBinDir }).catch(() => {});
+      }
+    }
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }

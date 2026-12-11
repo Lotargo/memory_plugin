@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { resolve, join } from 'node:path';
 import { getDatabase, closeDatabase } from '../db/database.js';
+import { stopPgRuntime } from '../db/pg_runtime.js';
 import { MEMORY_DIR } from '../memory.js';
 import { migrateKnowledge, manageKnowledgeLinks } from '../services/knowledge_links_service.js';
 import { readNotebook, mutateNotebook } from '../services/notebook_service.js';
@@ -15,7 +16,7 @@ try {
   assert.equal(process.env.MEMORY_DIAGNOSTIC_ISOLATED, '1');
   assert.equal(resolve(MEMORY_DIR), resolve(join(process.cwd(), 'memory')));
   const db = await getDatabase();
-  assert.equal(db.localDb.prepare('SELECT count(*) n FROM documents').get().n, 0);
+  assert.equal(Number((await db.get('SELECT count(*) AS n FROM documents')).n), 0);
   await migrateKnowledge();
   checks.push({ name: 'isolated-store', status: 'passed' });
   const content = '# Unicorn\n\nBackend uses Go and PostgreSQL.\n';
@@ -33,7 +34,7 @@ try {
   const listed = await manageKnowledgeLinks({ action: 'list', scopeKey: 'global', factRef: saved.records[0].ref });
   assert.equal(listed.items.length, 1); assert.equal(listed.items[0].status, 'valid');
   assert.equal(listed.items[0].coordinatesConfirmed, true);
-  assert.ok(db.localDb.prepare('SELECT metadata_json FROM graph_edges').all().some(row => JSON.parse(row.metadata_json || '{}').linkIds?.includes(link.linkId)));
+  assert.ok((await db.all('SELECT metadata_json FROM graph_edges')).some(row => JSON.parse(row.metadata_json || '{}').linkIds?.includes(link.linkId)));
   checks.push({ name: 'scoped-link-graph-projection', status: 'passed' });
   const raw = await readKnowledge({ scopeKey: 'global', docId: doc.docId });
   assert.equal(raw.raw.text, content.trimEnd());
@@ -47,4 +48,9 @@ try {
   process.stdout.write(JSON.stringify({ status: 'failed', checks, failedCheck: checks.length,
     error: { code: error.code || 'DIAGNOSTIC_FAILED', message: String(error.message).slice(0,1000) } }));
   process.exitCode = 1;
-} finally { closeDatabase(); }
+} finally {
+  await closeDatabase().catch(() => {});
+  if (!process.env.MEMORY_PG_TEST_URL) {
+    await stopPgRuntime({ memoryDir: MEMORY_DIR }).catch(() => {});
+  }
+}

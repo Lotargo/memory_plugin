@@ -16,7 +16,7 @@ if (process.env.CI || process.env.CONTINUOUS_INTEGRATION || process.env.DEBIAN_F
       `  ⚠️  @lotargo/memory_plugin requires Node.js ${SUPPORTED_NODE_RANGE}\n` +
       `     Detected: Node.js ${process.versions.node}\n` +
       `\n` +
-      `     SQLite FTS5 and supported browser dependencies are required.\n` +
+      `     A supported Node.js runtime and browser dependencies are required.\n` +
       `     The server WILL NOT START\n` +
       `     on your current version.\n` +
       `\n` +

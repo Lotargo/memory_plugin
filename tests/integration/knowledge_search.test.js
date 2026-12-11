@@ -17,7 +17,7 @@ const {getModelRuntimeStatus}=await import('../../mcp-server/ml/model_manager.js
 const {addDocumentScope}=await import('../../mcp-server/rag_scope.js');
 const nativeFetch=globalThis.fetch;let calls=0,app;globalThis.fetch=async()=>{calls++;throw new Error('Offline trial');};
 try {
-  const f=await createKnowledgeFixture(),sql=f.db.localDb;await migrateKnowledge();updateConfig({rerankerEnabled:true});
+  const f=await createKnowledgeFixture(),sql=f.db;await migrateKnowledge();updateConfig({rerankerEnabled:true});
   const search=(query,extra={})=>inspectKnowledge({action:'search',scopeKey:f.a,query,...extra});
   const found=await search('explicit scope');assert.ok(found.items.some(hit=>hit.docId===f.note));assert.equal(found.searchMode,'lexical');assert.equal(found.model,null);
   assert.equal(getModelRuntimeStatus().embedding.loaded,false);assert.equal(getModelRuntimeStatus().reranker.loaded,false);
@@ -36,37 +36,35 @@ try {
   assert.ok((await search('Afteruniqueterm')).items.some(hit=>hit.docId===note));assert.equal((await search('Beforeuniqueterm')).items.length,0);
   assert.equal((await inspectKnowledge({action:'links',scopeKey:f.a,docId:note})).items[0].status,'needs_review');
   const {captureLocal,packPayload,unpackPayload,sha256,stateHash}=await import('../../mcp-server/admin/full_snapshot.js');
-  const historic=captureLocal(f.db,process.env.MEMORY_DIR,BLOBS_DIR,getConfig());await addDocumentScope(f.db,note,f.b);
+  const historic=await captureLocal(f.db,process.env.MEMORY_DIR,BLOBS_DIR,getConfig());await addDocumentScope(f.db,note,f.b);
   const un={scopeKey:f.a,docId:note,operation:'unlink-scope'},up=await remove({action:'preview',...un});await remove({action:'apply',...un,previewToken:up.previewToken,confirm:true});
   assert.equal((await search('Afteruniqueterm')).items.length,0);assert.ok((await inspectKnowledge({action:'search',scopeKey:f.b,query:'Afteruniqueterm'})).items.length);
   const del={scopeKey:f.b,docId:note,operation:'delete'},dp=await remove({action:'preview',...del});await remove({action:'apply',...del,previewToken:dp.previewToken,confirm:true});
   assert.equal((await inspectKnowledge({action:'search',scopeKey:f.b,query:'Afteruniqueterm'})).items.length,0);
-  const current=captureLocal(f.db,process.env.MEMORY_DIR,BLOBS_DIR,getConfig());assert.ok(historic.tables.documents.some(row=>row.id===note));assert.ok(!current.tables.documents.some(row=>row.id===note));
+  const current=await captureLocal(f.db,process.env.MEMORY_DIR,BLOBS_DIR,getConfig());assert.ok(historic.tables.documents.some(row=>row.id===note));assert.ok(!current.tables.documents.some(row=>row.id===note));
   const bytes=await packPayload(current);await unpackPayload(bytes,sha256(bytes),stateHash(current));
   // Policy expansion reports the ACTUAL parent; invalid foreign source cannot leak.
   const table=await create({title:'Table',content:'# Prices\n\n| Item | Price |\n| --- | --- |\n| Tablevalueterm | 10 |\n| Second | 20 |'});
-  const medium=sql.prepare("SELECT id FROM medium_chunks WHERE doc_id=? AND block_type='table'").get(table);
-  assert.ok(medium);const micro=sql.prepare('SELECT id,section_id FROM micro_chunks WHERE doc_id=? LIMIT 1').get(table);
-  sql.prepare("UPDATE micro_chunks SET content='Policyqueryterm',retrieval_policy='table_summary',policy_source_id=? WHERE id=?").run(medium.id,micro.id);
-  sql.prepare("UPDATE micro_chunks_fts SET content='Policyqueryterm' WHERE id=?").run(micro.id);
+  const medium=await sql.get("SELECT id FROM medium_chunks WHERE doc_id = $1 AND block_type='table'", [table]);
+  assert.ok(medium);const micro=await sql.get('SELECT id,section_id FROM micro_chunks WHERE doc_id = $1 LIMIT 1', [table]);
+  await sql.run("UPDATE micro_chunks SET content='Policyqueryterm',retrieval_policy='table_summary',policy_source_id = $1 WHERE id = $2", [medium.id,micro.id]);
   const policy=await search('Policyqueryterm');assert.equal(policy.items[0].fragment.level,'medium');assert.match(policy.items[0].text,/Tablevalueterm/);assert.equal(policy.items[0].policy.expanded,true);
   // Sharing a policy source does not turn an ordinary micro chunk into a summary.
-  sql.prepare("INSERT INTO micro_chunks(id,section_id,doc_id,content,vector,token_count,medium_id,retrieval_policy,policy_source_id) SELECT 'plain-policy',section_id,doc_id,'Plainpolicyterm',vector,token_count,medium_id,'micro_chunk',policy_source_id FROM micro_chunks WHERE id=?").run(micro.id);
-  sql.prepare("INSERT INTO micro_chunks_fts(id,content,breadcrumbs) VALUES('plain-policy','Plainpolicyterm','')").run();
+  await sql.run("INSERT INTO micro_chunks(id,section_id,doc_id,content,breadcrumbs,vector,token_count,medium_id,retrieval_policy,policy_source_id) SELECT 'plain-policy',section_id,doc_id,'Plainpolicyterm','',vector,token_count,medium_id,'micro_chunk',policy_source_id FROM micro_chunks WHERE id = $1", [micro.id]);
   const plain=(await search('Policyqueryterm Plainpolicyterm')).items.find(item=>item.chunkId==='plain-policy');assert.ok(plain);assert.equal(plain.fragment.level,'micro');assert.equal(plain.text,'Plainpolicyterm');
-  sql.prepare("DELETE FROM micro_chunks_fts WHERE id='plain-policy'").run();sql.prepare("DELETE FROM micro_chunks WHERE id='plain-policy'").run();
+  await sql.run("DELETE FROM micro_chunks WHERE id='plain-policy'");
   assert.equal((await search('Policyqueryterm',{policyExpansion:false})).items[0].fragment.level,'micro');
-  const privateMedium=sql.prepare('SELECT id FROM medium_chunks WHERE doc_id=?').get(f.privateB).id;
-  sql.prepare('UPDATE micro_chunks SET policy_source_id=? WHERE id=?').run(privateMedium,micro.id);
+  const privateMedium=(await sql.get('SELECT id FROM medium_chunks WHERE doc_id = $1', [f.privateB])).id;
+  await sql.run('UPDATE micro_chunks SET policy_source_id = $1 WHERE id = $2', [privateMedium,micro.id]);
   const protectedResult=await search('Policyqueryterm');assert.equal(protectedResult.items[0].fragment.level,'micro');assert.ok(!JSON.stringify(protectedResult).includes('Never show this'));assert.ok(!JSON.stringify(protectedResult).includes(privateMedium));
-  const privateSection=sql.prepare('SELECT id FROM sections WHERE doc_id=?').get(f.privateB).id;sql.prepare('UPDATE micro_chunks SET section_id=? WHERE id=?').run(privateSection,micro.id);
-  assert.equal((await search('Policyqueryterm')).items.length,0);sql.prepare('UPDATE micro_chunks SET section_id=?,policy_source_id=? WHERE id=?').run(micro.section_id,medium.id,micro.id);
+  const privateSection=(await sql.get('SELECT id FROM sections WHERE doc_id = $1', [f.privateB])).id;await sql.run('UPDATE micro_chunks SET section_id = $1 WHERE id = $2', [privateSection,micro.id]);
+  assert.equal((await search('Policyqueryterm')).items.length,0);await sql.run('UPDATE micro_chunks SET section_id = $1,policy_source_id = $2 WHERE id = $3', [micro.section_id,medium.id,micro.id]);
   const model='Fake/dense',denseNote=await create({title:'Mock vector',content:'Denseterm'});
-  sql.prepare('UPDATE micro_chunks SET vector=? WHERE doc_id=?').run(Buffer.from(new Float32Array([1,0]).buffer),denseNote);
-  sql.prepare('UPDATE documents SET metadata_json=? WHERE id=?').run(JSON.stringify({source_type:'note',index_state:'dense',embedding_provenance:{model,dimension:2}}),denseNote);
+  await sql.run('UPDATE micro_chunks SET vector = $1, embedding = $2::vector WHERE doc_id = $3', [Buffer.from(new Float32Array([1,0]).buffer),'[1,0]',denseNote]);
+  await sql.run('UPDATE documents SET metadata_json = $1 WHERE id = $2', [JSON.stringify({source_type:'note',index_state:'dense',embedding_provenance:{model,dimension:2}}),denseNote]);
   const options={modelStatus:()=>({model,dimension:2,available:true,cached:'mock',loaded:true}),embed:async()=>new Float32Array([1,0])};
   const dense=await searchKnowledge({action:'search',scopeKey:f.a,query:'Semantic',searchMode:'dense'},options);assert.ok(dense.items.some(hit=>hit.docId===denseNote&&hit.scores.cosine===1));
-  const conflictOptions={...options,embed:async()=>{sql.prepare('UPDATE documents SET title=? WHERE id=?').run('Concurrent title',denseNote);return new Float32Array([1,0]);}};
+  const conflictOptions={...options,embed:async()=>{await sql.run('UPDATE documents SET title = $1 WHERE id = $2', ['Concurrent title',denseNote]);return new Float32Array([1,0]);}};
   await assert.rejects(searchKnowledge({action:'search',scopeKey:f.a,query:'Semantic',searchMode:'dense'},conflictOptions),e=>e.code==='CONFLICT');
   const cli=JSON.parse(execFileSync(process.execPath,['mcp-server/cli_boot.js','knowledge','search','--scope-key',f.a,'--query','Policyqueryterm','--policy-expansion','false'],{env:process.env,encoding:'utf8'}));assert.equal(cli.items[0].fragment.level,'micro');
   const adapterInput={action:'search',scopeKey:f.a,query:'Policyqueryterm',policyExpansion:false};
@@ -84,4 +82,4 @@ try {
   const url=`${app.origin}/api/knowledge?action=search&scopeKey=${encodeURIComponent(f.a)}&query=Policyqueryterm&policyExpansion=true`;
   assert.equal((await fetch(url,{headers})).status,200);assert.equal((await fetch(url)).status,401);assert.equal((await fetch(url+'&policyExpansion=false',{headers})).status,400);
   console.log('K6 PASS: fact→Note→chunk→graph→edit→fresh retrieval→unlink→purge, historical/current full ZIP, lexical/index/snippet/policy, foreign-parent protection, mock dense/stale query, local-only model gate, CLI/HTTP and zero lexical model/network calls.');
-}finally{globalThis.fetch=nativeFetch;if(app)await app.close();closeDatabase();fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}
+}finally{globalThis.fetch=nativeFetch;if(app)await app.close();await closeDatabase();if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}

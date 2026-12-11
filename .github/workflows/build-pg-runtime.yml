@@ -1,0 +1,175 @@
+name: PostgreSQL npm release verification
+
+on:
+  push:
+    branches: [codex/postgres-npm-preview]
+  workflow_dispatch:
+
+# Candidate builds must never publish to GitHub Releases, npm, or Pages.
+permissions:
+  contents: read
+
+concurrency:
+  group: pg-npm-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Audit and pack npm candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm run check:package
+      - run: npm audit --omit=dev --audit-level=low
+      - name: Pack exact release tarball
+        shell: bash
+        run: |
+          mkdir -p dist/package
+          npm pack --ignore-scripts --pack-destination dist/package
+          cd dist/package
+          for file in *.tgz; do sha256sum "$file" > "$file.sha256"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-candidate
+          path: dist/package/*
+          compression-level: 0
+          if-no-files-found: error
+
+  build:
+    name: Build runtime (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: win32-x64, runner: windows-2025 }
+          - { platform: linux-x64, runner: ubuntu-22.04 }
+          - { platform: darwin-arm64, runner: macos-15 }
+          - { platform: darwin-x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify the runner architecture
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+        run: node -e "require('node:assert/strict').equal(process.platform + '-' + process.arch, process.env.EXPECTED_PLATFORM)"
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison flex patchelf
+      - name: Build Windows runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node scripts/build-pg-runtime-local.mjs `
+            --out "$env:RUNNER_TEMP/pg-runtime" `
+            --cache "$env:RUNNER_TEMP/pg-cache" `
+            --archive "dist/runtime/pg-runtime-win32-x64.zip"
+      - name: Build relocatable POSIX runtime
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/build-pg-runtime-posix.sh dist/runtime
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg-archive-${{ matrix.platform }}
+          path: dist/runtime/*
+          compression-level: 0
+          if-no-files-found: error
+
+  smoke:
+    name: Fresh npm install (${{ matrix.platform }})
+    needs: [build, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: win32-x64, runner: windows-2025, ext: zip, node: "22" }
+          - { platform: linux-x64, runner: ubuntu-22.04, ext: tar.gz, node: "24" }
+          - { platform: darwin-arm64, runner: macos-15, ext: tar.gz, node: "24" }
+          - { platform: darwin-x64, runner: macos-15-intel, ext: tar.gz, node: "22" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-candidate
+          path: dist/package
+      - uses: actions/download-artifact@v4
+        with:
+          name: pg-archive-${{ matrix.platform }}
+          path: dist/runtime
+      - name: Install verified tarball, automatically provision PG and test the plugin
+        shell: bash
+        env:
+          RUNTIME_FILE: pg-runtime-${{ matrix.platform }}.${{ matrix.ext }}
+        run: |
+          (cd dist/package && if command -v sha256sum >/dev/null; then sha256sum -c ./*.tgz.sha256; else shasum -a 256 -c ./*.tgz.sha256; fi)
+          npm run smoke:package -- dist/package/*.tgz --runtime-archive "dist/runtime/$RUNTIME_FILE"
+
+  regression:
+    name: Linux regression and SQLite migration
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pg-archive-linux-x64
+          path: dist/runtime
+      - name: Run the suite against the release PostgreSQL binaries
+        shell: bash
+        run: |
+          (cd dist/runtime && sha256sum -c pg-runtime-linux-x64.tar.gz.sha256)
+          mkdir -p "$RUNNER_TEMP/pg-portable"
+          tar -xzf dist/runtime/pg-runtime-linux-x64.tar.gz -C "$RUNNER_TEMP/pg-portable"
+          npm ci --ignore-scripts --no-audit --no-fund
+          MEMORY_PG_BIN_DIR="$RUNNER_TEMP/pg-portable" npm test
+
+  release-assets:
+    name: Assemble verified PostgreSQL release assets
+    needs: [smoke, regression]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pg-archive-*
+          path: dist/runtime
+          merge-multiple: true
+      - run: node scripts/pg-release-assets.mjs dist/runtime
+      - uses: actions/upload-artifact@v4
+        with:
+          name: postgres-release-assets
+          path: dist/runtime/*
+          compression-level: 0
+          if-no-files-found: error

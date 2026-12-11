@@ -23,9 +23,11 @@ import {
 import { closeDatabase } from "../mcp-server/db/database.js";
 import { startSnapshotScheduler, stopSnapshotScheduler } from "../mcp-server/admin/cloud_snapshots.js";
 import { requireProjectKey } from "../mcp-server/tools/helpers.js";
-import { resolveRagScopeKey, resolveRagScopeKeys, resolveManageRagScopeKeys, removeDocumentScopes } from "../mcp-server/rag_scope.js";
+import { resolveRagScopeKey, resolveRagScopeKeys } from "../mcp-server/rag_scope.js";
+import { readKnowledgeDocument, listKnowledgeDocuments, getKnowledgeStats, deleteKnowledgeDocument } from "../mcp-server/tools/core/knowledge_read_core.js";
 import { KNOWLEDGE_INSPECT_DESCRIPTION, KNOWLEDGE_INSPECT_FIELDS, inspectKnowledgeTool } from "../mcp-server/tools/core/knowledge_inspect_core.js";
 import { KNOWLEDGE_LINKS_DESCRIPTION, KNOWLEDGE_LINKS_FIELDS, knowledgeLinksTool } from '../mcp-server/tools/core/knowledge_links_core.js';
+import { KNOWLEDGE_REVIEW_DESCRIPTION, KNOWLEDGE_REVIEW_FIELDS, knowledgeReviewTool } from '../mcp-server/tools/core/knowledge_review_core.js';
 import { KNOWLEDGE_CONTENT_DESCRIPTION, KNOWLEDGE_CONTENT_FIELDS, knowledgeContentTool } from '../mcp-server/tools/core/knowledge_content_core.js';
 // Shared Notebook tool implementations — the same code the MCP server runs, so
 // a fix in one surface can no longer miss the other.
@@ -317,7 +319,7 @@ export const MemoryPlugin = async ({ directory, worktree, client }) => {
       },
 
       "memory_info": {
-        description: "Show memory storage paths (store files, MEMORY_DIR, SQLite DB), fact counts, and Knowledge Base stats.",
+        description: "Show memory storage paths (Notebook files, MEMORY_DIR, PostgreSQL), fact counts, and Knowledge Base stats.",
         args: {
           directory: { type: "string", description: "Optional workspace/project directory path to inspect (default: current directory)" },
           project: { type: "string", description: "Alias for directory" },
@@ -558,6 +560,10 @@ export const MemoryPlugin = async ({ directory, worktree, client }) => {
         description: KNOWLEDGE_LINKS_DESCRIPTION, args: KNOWLEDGE_LINKS_FIELDS,
         async execute(input) { return (await knowledgeLinksTool(input)).content[0].text; },
       },
+      "manage_knowledge_review": {
+        description: KNOWLEDGE_REVIEW_DESCRIPTION, args: KNOWLEDGE_REVIEW_FIELDS,
+        async execute(input) { return (await knowledgeReviewTool(input, 'opencode')).content[0].text; },
+      },
       "manage_knowledge_base": {
         description:
           "Manage the project-isolated RAG knowledge base: inspect stats, list documents, read full raw document, unlink/delete documents, or export/import complete snapshots.",
@@ -579,101 +585,23 @@ export const MemoryPlugin = async ({ directory, worktree, client }) => {
         },
         async execute(input, { worktree, directory: ctxDir } = {}) {
           if(RAG_MAINTENANCE_ACTIONS.includes(input.action))return JSON.stringify(await executeRagMaintenanceTool(input),null,2);
-          const { action, docId, snapshotPath, scope, directory, project }=input;
-          const { getDatabase } = await import("../mcp-server/db/database.js");
-          const db = await getDatabase();
-          const effectiveDir = directory || project || ctxDir;
-          const scopeKeys = ["stats", "list", "read_document", "delete"].includes(action)
-            ? await resolveManageRagScopeKeys(action, scope, { worktree, directory: effectiveDir })
-            : null;
-          const placeholders = scopeKeys ? scopeKeys.map(() => "?").join(",") : "";
-          const visibleDocWhere = scopeKeys
-            ? `EXISTS (SELECT 1 FROM document_scopes ds WHERE ds.doc_id = d.id AND ds.scope_key IN (${placeholders}))`
-            : "1=1";
+          const { action, docId, scope, directory, project }=input;
+          const sharedCtx = { worktree: worktree ?? null, directory: directory || project || ctxDir };
 
           if (action === "stats") {
-            const docCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM documents d WHERE ${visibleDocWhere}`).get(...scopeKeys);
-            const docCount = docCountRow ? docCountRow.cnt : 0;
-            const secCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM sections s JOIN documents d ON d.id = s.doc_id WHERE ${visibleDocWhere}`).get(...scopeKeys);
-            const secCount = secCountRow ? secCountRow.cnt : 0;
-            const chunkCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM micro_chunks m JOIN documents d ON d.id = m.doc_id WHERE ${visibleDocWhere}`).get(...scopeKeys);
-            const chunkCount = chunkCountRow ? chunkCountRow.cnt : 0;
-            const visibleDocIds = await db.prepare(`SELECT d.id FROM documents d WHERE ${visibleDocWhere}`).all(...scopeKeys);
-            let edgeCount = 0;
-            if (visibleDocIds.length > 0) {
-              const docIds = visibleDocIds.map((row) => row.id);
-              const docPlaceholders = docIds.map(() => "?").join(",");
-              const ownedRows = await db.prepare(`
-                SELECT id FROM sections WHERE doc_id IN (${docPlaceholders})
-                UNION SELECT id FROM medium_chunks WHERE doc_id IN (${docPlaceholders})
-                UNION SELECT id FROM micro_chunks WHERE doc_id IN (${docPlaceholders})
-              `).all(...docIds, ...docIds, ...docIds);
-              const ownedIds = [...docIds, ...ownedRows.map((row) => row.id)];
-              const edgePlaceholders = ownedIds.map(() => "?").join(",");
-              const edgeCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM graph_edges WHERE source_id IN (${edgePlaceholders}) OR target_id IN (${edgePlaceholders})`).get(...ownedIds, ...ownedIds);
-              edgeCount = edgeCountRow ? edgeCountRow.cnt : 0;
-            }
-            return JSON.stringify(
-              {
-                documents: docCount,
-                sections: secCount,
-                micro_chunks: chunkCount,
-                graph_edges: edgeCount,
-              },
-              null,
-              2
-            );
+            return JSON.stringify(await getKnowledgeStats({ scope, directory, project }, sharedCtx), null, 2);
           }
 
           if (action === "list") {
-            const docs = await db
-              .prepare(`SELECT d.id, d.title, d.path, d.blob_hash, d.created_at FROM documents d WHERE ${visibleDocWhere} ORDER BY d.created_at DESC`)
-              .all(...scopeKeys);
-            return JSON.stringify(docs, null, 2);
+            return JSON.stringify(await listKnowledgeDocuments({ scope, directory, project }, sharedCtx), null, 2);
           }
 
           if (action === "read_document") {
-            if (!docId) throw new Error("docId parameter is required for read_document action");
-            const doc = await db
-              .prepare(`SELECT d.id, d.title, d.path, d.blob_hash, d.created_at FROM documents d WHERE (d.id = ? OR d.path = ? OR d.title = ?) AND ${visibleDocWhere}`)
-              .get(docId, docId, docId, ...scopeKeys);
-            if (!doc) {
-              throw new Error(`Document not found in knowledge base for docId: ${docId}`);
-            }
-            const { readBlob } = await import("../mcp-server/storage/blob_store.js");
-            const rawContent = await readBlob(doc.blob_hash);
-            return JSON.stringify(
-              {
-                id: doc.id,
-                title: doc.title,
-                path: doc.path,
-                created_at: doc.created_at,
-                content: rawContent,
-              },
-              null,
-              2
-            );
+            return JSON.stringify(await readKnowledgeDocument({ docId, scope, directory, project }, sharedCtx), null, 2);
           }
 
           if (action === "delete") {
-            if (!docId) throw new Error("docId parameter is required for delete action");
-            const visible = await db
-              .prepare(`SELECT d.id FROM documents d WHERE (d.id = ? OR d.path = ? OR d.title = ?) AND ${visibleDocWhere}`)
-              .get(docId, docId, docId, ...scopeKeys);
-            if (!visible) throw new Error(`Document not found in the selected RAG scope for docId: ${docId}`);
-            const scopeRemoval = await removeDocumentScopes(db, visible.id, scopeKeys);
-            if (scopeRemoval.remainingScopes > 0) {
-              return JSON.stringify({
-                deleted: false,
-                unlinked: true,
-                docId: visible.id,
-                removedScopes: scopeRemoval.removedScopes,
-                remainingScopes: scopeRemoval.remainingScopes,
-              }, null, 2);
-            }
-            const { deleteDocument } = await import("../mcp-server/ingest/pipeline.js");
-            const result = scopeRemoval;
-            return JSON.stringify(result, null, 2);
+            return JSON.stringify(await deleteKnowledgeDocument({ docId, scope, directory, project }, sharedCtx), null, 2);
           }
 
           throw new Error(`Unknown action: ${action}`);

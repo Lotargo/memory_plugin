@@ -74,8 +74,8 @@ try {
 
   const db = await getDatabase();
   // Link guard must run even when a document's raw source is unavailable.
-  await db.prepare("INSERT INTO documents (id, title, path, blob_hash, checksum, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("doc-1", "Source", "source.md", "hash", "hash", Date.now(), Date.now());
-  await db.prepare("INSERT INTO knowledge_links (id, fact_key, fact_text, doc_id, relation_type, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("link-1", key, "preserved", "doc-1", "LINKS_TO", Date.now());
+  await db.run("INSERT INTO documents (id, title, path, blob_hash, checksum, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)", ["doc-1", "Source", "source.md", "hash", "hash", Date.now(), Date.now()]);
+  await db.run("INSERT INTO knowledge_links (id, fact_key, fact_text, doc_id, relation_type, created_at) VALUES ($1, $2, $3, $4, $5, $6)", ["link-1", key, "preserved", "doc-1", "LINKS_TO", Date.now()]);
   const linkedRequest = { key, expectedVersion: doc.version, ref: doc.records[0].ref, action: "update", fields: { body: "break link" } };
   await assert.rejects(service.mutateNotebook(linkedRequest), { code: "UNSUPPORTED" });
   await assert.rejects(service.mutateNotebook({ ...linkedRequest, action: "delete", confirmDelete: true }), { code: "UNSUPPORTED" });
@@ -129,7 +129,7 @@ try {
   // blob before testing full checkpoints, which correctly reject missing blobs.
   const { saveBlob } = await import("../../mcp-server/storage/blob_store.js");
   const source = await saveBlob("source for preserved link");
-  await (await getDatabase()).prepare("UPDATE documents SET blob_hash = ?, checksum = ? WHERE id = ?").run(source.hash, source.hash, "doc-1");
+  await (await getDatabase()).run("UPDATE documents SET blob_hash = $1, checksum = $2 WHERE id = $3", [source.hash, source.hash, "doc-1"]);
   const firstUpload = await snapshots.upload();
   assert.equal(firstUpload.status, "uploaded");
   cloudCalls.length = 0;
@@ -186,6 +186,6 @@ try {
   console.log("PASS dashboard: explicit scopes, protected deletion, version conflicts, links, directives, MCP/HTTP, zero cloud calls on UI edits, snapshot capture/upload/restore, stale drafts and migration status.");
 } finally {
   if (app) await app.close();
-  closeDatabase();
+  await closeDatabase();
   rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 }

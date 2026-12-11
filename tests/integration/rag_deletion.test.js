@@ -22,20 +22,24 @@ try {
     const survivor = await ingestDocument({ content: "# Keep me\n\nUnrelated memory.", generateEmbeddings: false });
     const handlers = new Map();
     registerRagTools({ registerTool: (name, definition, handler) => handlers.set(name, handler) });
-    const prepare = db.prepare.bind(db);
-    db.prepare = sql => /DELETE FROM documents/.test(sql)
-      ? { run: async () => { throw new Error("Deletion unavailable"); } } : prepare(sql);
+    const withTx = db.withTransaction.bind(db);
+    db.withTransaction = (fn, opts) => withTx((tx) => {
+      const origRun = tx.run.bind(tx);
+      tx.run = (sql, params) => /DELETE FROM documents/.test(sql)
+        ? Promise.reject(new Error("Deletion unavailable")) : origRun(sql, params);
+      return fn(tx);
+    }, opts);
     await assert.rejects(handlers.get("manage_knowledge_base")({ action: "delete", docId: survivor.docId, scope: "global" }), /Deletion unavailable/);
-    db.prepare = prepare;
-    assert.ok(await db.prepare("SELECT id FROM documents WHERE id=?").get(survivor.docId));
-    assert.equal((await db.prepare("SELECT count(*) n FROM document_scopes WHERE doc_id=?").get(survivor.docId)).n, 1, "failed public deletion preserves its last visible scope");
+    db.withTransaction = withTx;
+    assert.ok(await db.get("SELECT id FROM documents WHERE id = $1", [survivor.docId]));
+    assert.equal((await db.get("SELECT count(*) n FROM document_scopes WHERE doc_id = $1", [survivor.docId])).n, 1, "failed public deletion preserves its last visible scope");
     assert.equal(await blobExists(survivor.blobHash), true);
     const result = await deleteDocument(victim.docId, db);
     assert.equal(result.deleted, true);
     assert.equal(result.syncPending, false);
-    assert.equal(await db.prepare("SELECT id FROM documents WHERE id=?").get(victim.docId), undefined);
+    assert.equal(await db.get("SELECT id FROM documents WHERE id = $1", [victim.docId]), undefined);
     assert.equal(await blobExists(victim.blobHash), false);
-    assert.equal(await db.prepare("SELECT name FROM sqlite_master WHERE name='sync_queue'").get(), undefined);
+    assert.equal(await db.get("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'sync_queue'"), undefined);
     assert.equal(db.cloudClient, null, "local deletion never opens a cloud client");
   }
 
@@ -50,14 +54,14 @@ try {
       await touchDocument(custom, isolated.docId);
       await reindexEmbeddings({ customDb: custom, dimension: 2, embedFn: async texts => texts.map(() => new Float32Array([0.5, 0.5])) });
       await deleteDocument(isolated.docId, custom, customBlobs);
-      assert.equal(await custom.prepare("SELECT name FROM sqlite_master WHERE name='sync_queue'").get(), undefined);
+      assert.equal(await custom.get("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'sync_queue'"), undefined);
       assert.equal(custom.cloudClient, null);
-      assert.equal(await primary.prepare("SELECT id FROM documents WHERE id=?").get(isolated.docId), undefined);
-    } finally { custom.close(); }
+      assert.equal(await primary.get("SELECT id FROM documents WHERE id = $1", [isolated.docId]), undefined);
+    } finally { await custom.close(); }
   }
   console.log("PASS: Local deletion rollback and custom database isolation in both working modes.");
 } finally {
-  closeDatabase();
+  await closeDatabase();
   try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
   catch (error) { if (!["EPERM", "EBUSY"].includes(error.code)) throw error; }
 }

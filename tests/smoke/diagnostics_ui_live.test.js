@@ -23,12 +23,13 @@ try {
         const preview=await diagnosticsRequest({action:'preview',operation:'cleanup-blobs'});
         const result=await diagnosticsRequest({action:'apply',operation:'cleanup-blobs',previewToken:preview.previewToken,confirm:true},{afterFile:()=>{throw new Error('isolated fault');}});console.log(JSON.stringify(result));
       }
-      if(command==='readback')console.log(JSON.stringify({documents:f.db.localDb.prepare('SELECT count(*) n FROM documents').get().n,status:await diagnosticsRequest({action:'status'})}));
+      if(command==='readback')console.log(JSON.stringify({documents:(await f.db.get('SELECT count(*) n FROM documents')).n,status:await diagnosticsRequest({action:'status'})}));
       if(command==='stop'){process.stdin.pause();done();}
     });process.once('SIGINT',done);process.once('SIGTERM',done);
   });else console.log('PASS isolated diagnostic UI fixture');
 }finally{
-  if(app)await app.close();closeDatabase();
+  if(app)await app.close();await closeDatabase();
+  if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}
   if(dirname(resolve(root))!==resolve(tmpdir())||!root.startsWith(join(tmpdir(),'memory-diagnostics-ui-')))throw new Error('Unsafe fixture cleanup target');
   fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
 }

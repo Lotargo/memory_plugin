@@ -97,9 +97,10 @@ export async function runSmokeTests() {
     assert.ok(ing.microChunksCount > 0, "ingestion produced micro-chunks");
 
     const db = await getDatabase();
-    const vecRow = await db
-      .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(vector)),0) AS bytes FROM micro_chunks WHERE doc_id = ?")
-      .get(ing.docId);
+    const vecRow = await db.get(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(octet_length(vector)), 0)::int AS bytes FROM micro_chunks WHERE doc_id = $1",
+      [ing.docId]
+    );
     assert.ok(vecRow.bytes > 0, "vectors were actually written (not empty BLOBs)");
     assert.strictEqual(
       vecRow.bytes % (vecRow.n * 4),
@@ -195,7 +196,13 @@ export async function runSmokeTests() {
 
     console.log("✅ ALL SMOKE TESTS PASSED SUCCESSFULLY!");
   } finally {
-    try { closeDatabase(); } catch {}
+    try { await closeDatabase(); } catch {}
+    if (!process.env.MEMORY_PG_TEST_URL) {
+      try {
+        const { stopPgRuntime } = await import("../../mcp-server/db/pg_runtime.js");
+        await stopPgRuntime({ memoryDir: TEST_DIR });
+      } catch {}
+    }
     try { rmSync(TEST_DIR, { recursive: true, force: true }); } catch {}
   }
 }

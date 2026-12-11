@@ -76,23 +76,23 @@ export function buildGraphEdges(docId, hierarchy) {
 }
 
 export async function saveGraphEdges(db, edges) {
-  const stmt = db.prepare(`
-    INSERT OR IGNORE INTO graph_edges (source_id, target_id, relation_type)
-    VALUES (?, ?, ?);
-  `);
   for (const edge of edges) {
-    await stmt.run(edge.source_id, edge.target_id, edge.relation_type);
+    await db.run(
+      `INSERT INTO graph_edges (source_id, target_id, relation_type)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (source_id, target_id, relation_type) DO NOTHING`,
+      [edge.source_id, edge.target_id, edge.relation_type]
+    );
   }
 }
 
 export async function getRelatedSymbolsBatch(db, sectionIds) {
   if (!sectionIds || sectionIds.length === 0) return new Map();
-  const placeholders = sectionIds.map(() => "?").join(",");
-  const stmt = db.prepare(`
-    SELECT source_id, target_id FROM graph_edges
-    WHERE source_id IN (${placeholders}) AND relation_type = 'DEFINES_SYMBOL';
-  `);
-  const rows = await stmt.all(...sectionIds);
+  const rows = await db.all(
+    `SELECT source_id, target_id FROM graph_edges
+     WHERE source_id = ANY($1::text[]) AND relation_type = 'DEFINES_SYMBOL'`,
+    [sectionIds]
+  );
   const result = new Map();
   for (const r of rows) {
     const list = result.get(r.source_id) || [];

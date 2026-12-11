@@ -11,7 +11,8 @@ export async function runMemoryVerificationTests() {
   process.env.MEMORY_DIR = TEST_DIR;
 
   const { ensureDir, readMemory, readMemoryRaw, writeMemory, today, scopeKey } = await import("../../mcp-server/memory.js");
-  const { getDatabase } = await import("../../mcp-server/db/database.js");
+  const { getDatabase, closeDatabase } = await import("../../mcp-server/db/database.js");
+  const { stopPgRuntime } = await import("../../mcp-server/db/pg_runtime.js");
   const { ingestDocument } = await import("../../mcp-server/ingest/pipeline.js");
   const { hybridQuery } = await import("../../mcp-server/retrieval/retriever.js");
   const { readBlob, blobExists } = await import("../../mcp-server/storage/blob_store.js");
@@ -123,10 +124,10 @@ function executeHybridQuery(query) {
     console.log("  [PASS] CAS Blob Storage & SHA-256 deduplication OK");
 
     // C. Verify Database Schema & GraphRAG Symbol Extraction
-    const docRow = await db.prepare("SELECT * FROM documents WHERE id = ?").get(ingestRes.docId);
+    const docRow = await db.get("SELECT * FROM documents WHERE id = $1", [ingestRes.docId]);
     assert.strictEqual(docRow.title, "Architecture Guide", "Doc title match");
 
-    const symbolEdges = await db.prepare("SELECT * FROM graph_edges WHERE relation_type = 'DEFINES_SYMBOL'").all();
+    const symbolEdges = await db.all("SELECT * FROM graph_edges WHERE relation_type = 'DEFINES_SYMBOL'");
     const extractedSymbols = symbolEdges.map((e) => e.target_id.replace("symbol:", ""));
 
     assert(extractedSymbols.includes("MemoryStorageManager"), "Extracted class symbol 'MemoryStorageManager'");
@@ -146,9 +147,13 @@ function executeHybridQuery(query) {
     assert(queryRes[0].defined_symbols.includes("MemoryStorageManager"), "Returned section contains defined symbol");
     console.log("  [PASS] Knowledge Base Retrieval OK");
 
-    db.close();
+    await db.close();
     console.log("✅ ALL MEMORY & DOCUMENT LOGIC TESTS PASSED!");
   } finally {
+    await closeDatabase().catch(() => {});
+    if (!process.env.MEMORY_PG_TEST_URL) {
+      await stopPgRuntime({ memoryDir: TEST_DIR }).catch(() => {});
+    }
     if (existsSync(TEST_DIR)) {
       try {
         rmSync(TEST_DIR, { recursive: true, force: true });

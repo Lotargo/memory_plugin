@@ -39,7 +39,7 @@ export async function runPolicyRetrievalTests() {
     ].join("\n");
 
     const r = await ingestDocument({ content: tableDoc, path: "test_table.md", customDb: db, generateEmbeddings: false });
-    const chunks = await db.prepare("SELECT retrieval_policy, content FROM micro_chunks WHERE doc_id = ?").all(r.docId);
+    const chunks = await db.all("SELECT retrieval_policy, content FROM micro_chunks WHERE doc_id = $1", [r.docId]);
 
     const summary = chunks.find((c) => c.retrieval_policy === "table_summary");
     assert.ok(summary, "table_summary chunk created");
@@ -73,7 +73,7 @@ export async function runPolicyRetrievalTests() {
     ].join("\n");
 
     const r = await ingestDocument({ content: codeDoc, path: "test_code.md", customDb: db, generateEmbeddings: false });
-    const chunks = await db.prepare("SELECT retrieval_policy, content FROM micro_chunks WHERE doc_id = ?").all(r.docId);
+    const chunks = await db.all("SELECT retrieval_policy, content FROM micro_chunks WHERE doc_id = $1", [r.docId]);
 
     const sig = chunks.find((c) => c.retrieval_policy === "code_signature");
     assert.ok(sig, "code_signature chunk created");
@@ -130,7 +130,8 @@ export async function runPolicyRetrievalTests() {
   }
 
   } finally {
-    try { closeDatabase(); } catch {}
+    try { await db.close(); } catch {}
+    try { await closeDatabase(); } catch {}
     try { rmSync(temp, { recursive: true, force: true }); } catch {}
   }
   console.log(`✅ ALL POLICY RETRIEVAL TESTS PASSED (${passed}/7)`);

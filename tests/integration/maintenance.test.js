@@ -49,8 +49,8 @@ try {
   await fail(() => view('restore-settings', { backupId:'../../config' }), 'INVALID');
 
   const doc = await ingestDocument({ content:'# Source\nUse Go\n', type:'text', title:'Source', scope:'global', generateEmbeddings:false });
-  const db = await getDatabase(), sql = db.localDb;
-  sql.prepare(`INSERT INTO knowledge_links(id,fact_key,fact_text,doc_id,relation_type,created_at,fact_id,revision,status,source_revision) VALUES (?,?,?,?,?,?,?,?,?,?)`).run('link-a','project-a',factBody((await readMemory('project-a'))[0]),doc.docId,'RULES_FOR',Date.now(),'same',1,'valid',1);
+  const db = await getDatabase(), sql = db;
+  await sql.run(`INSERT INTO knowledge_links(id,fact_key,fact_text,doc_id,relation_type,created_at,fact_id,revision,status,source_revision) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, ['link-a','project-a',factBody((await readMemory('project-a'))[0]),doc.docId,'RULES_FOR',Date.now(),'same',1,'valid',1]);
   await fail(() => save(preview), 'CONFLICT', 'link changes invalidate preview');
   const linked = await view('migrate-titles', {key:'project-a'}), saved = await save(linked);
   assert.equal(saved.status,'saved'); assert.ok(fs.existsSync(saved.backup));
@@ -58,7 +58,7 @@ try {
   assert.deepEqual(fs.readFileSync(storeFilePath('global')), globalBefore); assert.deepEqual(fs.readFileSync(storeFilePath('project-b')), bBefore);
   assert.equal(factMeta((await readMemory('project-a'))[0]).keep,'1'); assert.equal(factMeta((await readMemory('project-a'))[0]).ttl,'90d');
   assert.equal(factMeta((await readMemory('project-a'))[1]).supersededBy,'same');
-  assert.equal(sql.prepare('SELECT fact_id FROM knowledge_links WHERE id=?').get('link-a').fact_id,'same');
+  assert.equal((await sql.get('SELECT fact_id FROM knowledge_links WHERE id = $1', ['link-a'])).fact_id,'same');
   assert.equal((await view('migrate-titles',{key:'project-a'})).changed,0);
   assert.equal((await migrateStoreTitles('project-a')).changed,0);
 
@@ -118,7 +118,7 @@ try {
   assert.ok((await readNotebook({key:'project-a'})).records.find(item=>item.id==='crash').title);
   assert.equal(fs.existsSync(join(root,'memory','.knowledge-journal.json')),false);
   const { getBlobPath } = await import('../../mcp-server/storage/blob_store.js');
-  const blob = getBlobPath(sql.prepare('SELECT blob_hash FROM documents WHERE id=?').get(doc.docId).blob_hash);
+  const blob = getBlobPath((await sql.get('SELECT blob_hash FROM documents WHERE id = $1', [doc.docId])).blob_hash);
   fs.appendFileSync(aFile,'- [2026-10-05 00:00] Backup guard <!-- id:guard -->\n');
   const guard = await view('migrate-titles',{key:'project-a'}), guardBytes=fs.readFileSync(aFile);
   fs.renameSync(blob,`${blob}.fixture-hold`);
@@ -156,5 +156,5 @@ try {
   assert.ok((await fetch(`${origin}/maintenance.js`)).ok);
   console.log('PASS maintenance: scoped migrations, stable legacy IDs, links/history, ZIP backups, settings restore/integrity, CAS/backup race, journal recovery, TUI and CLI/HTTP guards');
 } finally {
-  if(app) await app.close(); closeDatabase(); process.chdir(cwd); fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
+  if(app) await app.close(); await closeDatabase(); if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});} process.chdir(cwd); fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
 }

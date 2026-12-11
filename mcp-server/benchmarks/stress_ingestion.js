@@ -1,11 +1,11 @@
 import { readdir, readFile, stat } from "node:fs/promises";
-import { join, basename } from "node:path";
+import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { rmSync, existsSync } from "node:fs";
 import { getDatabase } from "../db/database.js";
 import { ingestDocument } from "../ingest/pipeline.js";
-import { embedText, resetExtractor } from "../ml/model_manager.js";
-import { CORPUS_DIR, fetchRealCorpus } from "./fetch_real_corpus.js";
+import { embedText } from "../ml/model_manager.js";
+import { fetchRealCorpus } from "./fetch_real_corpus.js";
 
 // RSS is too volatile to measure incremental ingestion memory because V8's RSS
 // retains free-list pages long after the underlying heap shrinks. We track
@@ -34,10 +34,9 @@ export async function runIngestionBenchmark(options = {}) {
   const subsetDocIds = options.subsetDocIds || null;
   const corpus = await fetchRealCorpus({ silent, onProgress, subsetDocIds });
   const TEST_DIR = join(tmpdir(), `memory_bench_ingest_${Date.now()}`);
-  const TEST_DB_PATH = join(TEST_DIR, "bench_memory.sqlite");
   const TEST_BLOB_DIR = join(TEST_DIR, "blobs");
 
-  const db = await getDatabase(TEST_DB_PATH);
+  const db = await getDatabase(":memory:");
 
   if (!silent) {
     printRichPanel("DOCUMENT INGESTION BENCHMARK", `Embeddings ONNX Enabled: ${options.generateEmbeddings}`);
@@ -126,8 +125,13 @@ export async function runIngestionBenchmark(options = {}) {
   const chunksPerSec = totalMicroChunks / durationSec;
   const peakDeltaMB = Math.max(peakMem - startMem, endMemPreGc - startMem) / (1024 * 1024);
 
-  const dbStat = await stat(TEST_DB_PATH);
-  const dbSizeBytes = dbStat.size;
+  const dbSizeRow = await db.get(
+    `SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0) AS bytes
+     FROM pg_class c
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'm', 't', 'i')`
+  );
+  const dbSizeBytes = Number(dbSizeRow?.bytes || 0);
 
   let blobSizeBytes = 0;
   if (existsSync(TEST_BLOB_DIR)) {
@@ -160,7 +164,7 @@ export async function runIngestionBenchmark(options = {}) {
     peakRamUsageMB: Number(peakDeltaMB.toFixed(2)),
     ramBaseline: baselineMemLabel,
     metric: "heapUsed + external",
-    dbPath: TEST_DB_PATH,
+    tempDir: TEST_DIR,
     blobDir: TEST_BLOB_DIR,
     dbInstance: db,
   };
@@ -186,10 +190,13 @@ export async function runIngestionBenchmark(options = {}) {
 
 if (process.argv[1] && process.argv[1].includes("stress_ingestion.js")) {
   const metrics = await runIngestionBenchmark({ generateEmbeddings: false });
-  if (existsSync(dirname(metrics.dbPath))) {
+  if (metrics.dbInstance) {
+    try { await metrics.dbInstance.close(); } catch {}
+  }
+  const cleanDir = metrics.tempDir || dirname(metrics.blobDir);
+  if (existsSync(cleanDir)) {
     try {
-      metrics.dbInstance.close();
-      rmSync(dirname(metrics.dbPath), { recursive: true, force: true });
+      rmSync(cleanDir, { recursive: true, force: true });
     } catch {}
   }
 }

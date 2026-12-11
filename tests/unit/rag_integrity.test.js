@@ -106,7 +106,7 @@ export async function runRagIntegrityTests() {
     endLine: 3,
     relationType: "EXPLAINS",
   });
-  const beforeLink = await db.prepare("SELECT id FROM knowledge_links WHERE doc_id = ?").get(docA.docId);
+  const beforeLink = await db.get("SELECT id FROM knowledge_links WHERE doc_id = $1", [docA.docId]);
   assert.ok(beforeLink?.id, "knowledge link exists before re-ingestion");
 
   const updatedA = await ingestDocument({
@@ -117,14 +117,16 @@ export async function runRagIntegrityTests() {
     projectScope: projectA,
   });
   assert.strictEqual(updatedA.docId, docA.docId, "re-ingestion preserves document identity");
-  const afterLink = await db.prepare("SELECT id FROM knowledge_links WHERE doc_id = ?").get(docA.docId);
+  const afterLink = await db.get("SELECT id FROM knowledge_links WHERE doc_id = $1", [docA.docId]);
   assert.strictEqual(afterLink?.id, beforeLink.id, "re-ingestion preserves Notebook knowledge links");
   assert.ok((await query("project alpha v2 token", ["global", projectA])).some((hit) => hit.doc_path === docA.path));
 
-  const chunk = await db.prepare("SELECT id, medium_id FROM micro_chunks WHERE doc_id = ? LIMIT 1").get(docA.docId);
+  const chunk = await db.get("SELECT id, medium_id FROM micro_chunks WHERE doc_id = $1 LIMIT 1", [docA.docId]);
   const vector = Buffer.from(new Float32Array([0.1, 0.2, 0.3, 0.4]).buffer);
-  await db.prepare("UPDATE micro_chunks SET vector = ?, retrieval_policy = ?, policy_source_id = ? WHERE id = ?")
-    .run(vector, "code_signature", chunk.medium_id, chunk.id);
+  await db.run(
+    "UPDATE micro_chunks SET vector = $1, retrieval_policy = $2, policy_source_id = $3 WHERE id = $4",
+    [vector, "code_signature", chunk.medium_id, chunk.id]
+  );
 
   const exportedDoc = await exportDocumentData(docA.docId, db);
   assert.ok(exportedDoc.micro_chunks[0].vector, "cloud payload includes vector bytes");
@@ -146,11 +148,11 @@ export async function runRagIntegrityTests() {
     customBlobDir: join(restoreDir, "blobs"),
     snapshotPathOrData: exported.snapshot,
   });
-  const restoredLink = await restoreDb.prepare("SELECT id FROM knowledge_links WHERE id = ?").get(beforeLink.id);
+  const restoredLink = await restoreDb.get("SELECT id FROM knowledge_links WHERE id = $1", [beforeLink.id]);
   assert.ok(restoredLink, "snapshot restores knowledge links");
-  const restoredScope = await restoreDb.prepare("SELECT scope_key FROM document_scopes WHERE doc_id = ? AND scope_key = ?").get(docA.docId, projectA);
+  const restoredScope = await restoreDb.get("SELECT scope_key FROM document_scopes WHERE doc_id = $1 AND scope_key = $2", [docA.docId, projectA]);
   assert.ok(restoredScope, "snapshot restores document scopes");
-  const restoredChunk = await restoreDb.prepare("SELECT vector, retrieval_policy, policy_source_id FROM micro_chunks WHERE id = ?").get(chunk.id);
+  const restoredChunk = await restoreDb.get("SELECT vector, retrieval_policy, policy_source_id FROM micro_chunks WHERE id = $1", [chunk.id]);
   assert.strictEqual(restoredChunk.vector.byteLength, vector.byteLength, "snapshot restores vector bytes");
   assert.strictEqual(restoredChunk.retrieval_policy, "code_signature");
   assert.strictEqual(restoredChunk.policy_source_id, chunk.medium_id);
@@ -159,15 +161,15 @@ export async function runRagIntegrityTests() {
   const moved = await moveKnowledgeScope(db, projectA, movedProject);
   assert.ok(moved.movedLinks >= 1);
   assert.ok(moved.movedDocuments >= 1);
-  const movedLink = await db.prepare("SELECT fact_key FROM knowledge_links WHERE id = ?").get(beforeLink.id);
+  const movedLink = await db.get("SELECT fact_key FROM knowledge_links WHERE id = $1", [beforeLink.id]);
   assert.strictEqual(movedLink.fact_key, movedProject, "project relink moves knowledge-link ownership");
-  const oldScope = await db.prepare("SELECT 1 AS found FROM document_scopes WHERE scope_key = ?").get(projectA);
+  const oldScope = await db.get("SELECT 1 AS found FROM document_scopes WHERE scope_key = $1", [projectA]);
   assert.ok(!oldScope, "project relink removes the old RAG scope");
-  const newScope = await db.prepare("SELECT 1 AS found FROM document_scopes WHERE doc_id = ? AND scope_key = ?").get(docA.docId, movedProject);
+  const newScope = await db.get("SELECT 1 AS found FROM document_scopes WHERE doc_id = $1 AND scope_key = $2", [docA.docId, movedProject]);
   assert.ok(newScope, "project relink moves RAG document scopes");
 
-  restoreDb.close();
-  closeDatabase();
+  await restoreDb.close();
+  await closeDatabase();
   rmSync(temp, { recursive: true, force: true });
   console.log("✅ RAG SCOPE, RE-INGEST, SYNC PAYLOAD & SNAPSHOT TESTS PASSED!");
 }

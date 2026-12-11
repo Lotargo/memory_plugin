@@ -30,7 +30,7 @@ const fail = (fn,code) => assert.rejects(fn,error=>error.code===code);
 let app;
 try {
   const fixture=await createKnowledgeFixture();
-  const memoryState=()=>stateHash(captureLocal(fixture.db,process.env.MEMORY_DIR,BLOBS_DIR,getConfig()));
+  const memoryState=async()=>stateHash(await captureLocal(fixture.db,process.env.MEMORY_DIR,BLOBS_DIR,getConfig()));
   write(join(root,'memory','sentinel.md'),'Notebook / RAG sentinel, keep exact');
   write(join(root,'.agents','mcp_config.json'),JSON.stringify({mcpServers:{'memory-agent':owned}}));
   write(join(root,'config','memory-agent','prompt.md'),'shared prompt preserved');
@@ -41,7 +41,7 @@ try {
   const foreignText = '\uFEFF# Foreign instructions\r\n\r\n';
   write(paths.geminiPromptPath,`${foreignText}${PROMPT_BLOCK}\r\n${PERSONA_START_MARKER}\nprivate instruction\n${PERSONA_END_MARKER}\r\n`);
   const originalConfig=fs.readFileSync(paths.geminiSettingsPath),originalPrompt=fs.readFileSync(paths.geminiPromptPath);
-  const originalMemory=memoryState();
+  const originalMemory=await memoryState();
   const status=await uninstallRequest({action:'status'}); assert.equal(status.items.length,5);assert.equal(status.recoveryRequired,false);
   assert.equal(JSON.stringify(status).includes('TEST_SECRET_KEEP_PRIVATE'),false);assert.equal(fs.existsSync(join(root,'memory','uninstall')),false);
   for(const input of [{action:'__proto__'},{action:'preview',client:'__proto__',operation:'uninstall'},{action:'preview',client:'gemini',operation:'shell'},
@@ -127,10 +127,12 @@ try {
   assert.equal(JSON.parse(fs.readFileSync(join(root,'.agents','mcp_config.json'))).mcpServers['memory-agent'].command,'npx');
   assert.equal(fs.readFileSync(paths.promptFile,'utf8'),'shared prompt preserved');
   assert.equal(fs.readFileSync(join(root,'cache','packages','memory-plugin.txt'),'utf8'),'cache preserved');
-  assert.equal(memoryState(),originalMemory,'Notebook, identities, RAG, graph, vectors and settings remain unchanged');
+  assert.equal(await memoryState(),originalMemory,'Notebook, identities, RAG, graph, vectors and settings remain unchanged');
   console.log('PASS fixed client uninstall, private backup, recovery, isolation, CLI/TUI and HTTP');
 } finally {
-  if(app)await app.close();closeDatabase();process.chdir(cwd);
+  if(app)await app.close();await closeDatabase();
+  if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}
+  process.chdir(cwd);
   if(dirname(resolve(root))!==resolve(tmpdir())||!root.startsWith(join(tmpdir(),'memory-client-removal-test-')))throw new Error('Unsafe fixture cleanup target');
   fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
 }

@@ -5,6 +5,13 @@ All notable changes to `@lotargo/memory_plugin` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0-beta.1]
+
+- Opt-in preview of the managed PostgreSQL storage engine. A fresh install provisions its own PostgreSQL 17 and pgvector on first use, with no system database or container required.
+- Notebook and knowledge workflows now include opt-in revision history and explicit review decisions. The long-term memory and RAG plans are still in progress.
+- SQLite migration is an explicit preview-and-apply step. It preserves the original database and creates a backup. Existing installations are not switched by installing the stable npm tag.
+- Release checks build and test native runtimes for Windows x64, Linux x64, macOS Apple Silicon and macOS Intel. The same npm tarball is installed and exercised on each platform.
+
 ## [1.7.2] - 2026-10-21
 
 - Added English (default), Russian and Simplified Chinese to the local dashboard. The sidebar language selector remembers its choice across reloads and port changes. Labels, dialogs, dates and counts update without losing drafts; stored content remains unchanged.

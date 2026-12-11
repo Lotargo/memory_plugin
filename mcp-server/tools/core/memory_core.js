@@ -21,6 +21,7 @@ import {
   isKeepFact,
   isExpiredLine,
   isSuperseded,
+  isRetractedFact,
   formatFactEntry,
   matchesQuery,
   matchesTags,
@@ -230,6 +231,7 @@ export async function recallFacts(
     if (isExpiredLine(factLine, now)) badges.push("EXPIRED");
     if (isKeepFact(factLine)) badges.push("KEEP");
     if (isSuperseded(factLine)) badges.push("SUPERSEDED");
+    if (isRetractedFact(factLine)) badges.push("RETRACTED");
     if (meta.inject === "1") badges.push("INJECT");
     if (isDirectiveFact(factLine)) {
       const { personaExclusionReasons } = await import('../../context/persona_context.js');
@@ -267,7 +269,7 @@ export async function recallFacts(
       .map((entry, storageIndex) => ({ entry, storageIndex }))
       .filter(
         ({ entry }) =>
-          (includeSuperseded || !isSuperseded(entry)) &&
+          (includeSuperseded || (!isSuperseded(entry) && !isRetractedFact(entry))) &&
           matchesQuery(entry, query) &&
           matchesTags(entry, tags) &&
           inDateRange(entry, since, until)
@@ -438,13 +440,15 @@ async function replaceFactText({ id, newText, title, kind, scope, directory, pro
     const { getDatabase } = await import("../../db/database.js");
     const db = await getDatabase();
     const { hasKnowledgeSchema } = await import('../../storage/knowledge_schema.js');
-    if (hasKnowledgeSchema(db)) return 'Fact updated; links retained by stable fact identity';
-    const linkedRows = await db
-      .prepare("SELECT * FROM knowledge_links WHERE fact_key = ? AND fact_text = ?")
-      .all(key, oldBody);
-    const res = await db
-      .prepare("UPDATE knowledge_links SET fact_text = ? WHERE fact_key = ? AND fact_text = ?")
-      .run(finalFact, key, oldBody);
+    if (await hasKnowledgeSchema(db)) return 'Fact updated; links retained by stable fact identity';
+    const linkedRows = await db.all(
+      "SELECT * FROM knowledge_links WHERE fact_key = $1 AND fact_text = $2",
+      [key, oldBody]
+    );
+    const res = await db.run(
+      "UPDATE knowledge_links SET fact_text = $1 WHERE fact_key = $2 AND fact_text = $3",
+      [finalFact, key, oldBody]
+    );
     linksUpdated = res.changes;
     if (linksUpdated) {
       const { touchDocument } = await import("../../graph/knowledge_linker.js");
@@ -453,22 +457,25 @@ async function replaceFactText({ id, newText, title, kind, scope, directory, pro
         const targetSpec = link.start_line
           ? `${link.doc_id}:L${link.start_line}-${link.end_line || link.start_line}`
           : link.doc_id;
-        await db.prepare(
-          "DELETE FROM graph_edges WHERE source_id = ? AND target_id = ? AND relation_type = ?"
-        ).run(
-          `fact:${key}:${oldBody.substring(0, 30)}`,
-          targetSpec,
-          link.relation_type || "LINKS_TO"
+        await db.run(
+          "DELETE FROM graph_edges WHERE source_id = $1 AND target_id = $2 AND relation_type = $3",
+          [
+            `fact:${key}:${oldBody.substring(0, 30)}`,
+            targetSpec,
+            link.relation_type || "LINKS_TO",
+          ]
         );
-        await db.prepare(`
-          INSERT OR IGNORE INTO graph_edges (source_id, target_id, relation_type, metadata_json, created_at)
-          VALUES (?, ?, ?, ?, ?)
-        `).run(
-          `fact:${key}:${finalFact.substring(0, 30)}`,
-          targetSpec,
-          link.relation_type || "LINKS_TO",
-          link.metadata_json || JSON.stringify({ linkId: link.id }),
-          link.created_at || Date.now()
+        await db.run(
+          `INSERT INTO graph_edges (source_id, target_id, relation_type, metadata_json, created_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (source_id, target_id, relation_type) DO NOTHING`,
+          [
+            `fact:${key}:${finalFact.substring(0, 30)}`,
+            targetSpec,
+            link.relation_type || "LINKS_TO",
+            link.metadata_json || JSON.stringify({ linkId: link.id }),
+            link.created_at || Date.now(),
+          ]
         );
         docIds.add(link.doc_id);
       }
@@ -492,7 +499,18 @@ async function syncGlobalPersonaPrompts() {
 
 export async function memoryInfo(_args = {}, ctx = {}) {
   const effectiveDir = extractEffectiveDir(_args, ctx) || process.cwd();
-  const dbPath = join(MEMORY_DIR, "storage", "memory.sqlite");
+  let pgDisplay = join(MEMORY_DIR, "pgdata");
+  try {
+    const { PGDATA_DIR } = await import("../../db/database.js");
+    const { resolveExternalPostgresUrl } = await import("../../db/pg_runtime.js");
+    const external = resolveExternalPostgresUrl();
+    if (external) {
+      const parsed = new URL(external.connectionString);
+      pgDisplay = `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}/${external.database} (external:${external.source})`;
+    } else {
+      pgDisplay = PGDATA_DIR;
+    }
+  } catch {}
   const activeKey = await resolveScopeKey("project", _args, ctx);
   const globalFile = storeFilePath(GLOBAL_KEY);
   const projectFile = activeKey ? storeFilePath(activeKey) : null;
@@ -507,8 +525,8 @@ export async function memoryInfo(_args = {}, ctx = {}) {
     const { getDatabase } = await import("../../db/database.js");
     const db = await getDatabase();
     const count = async (table) => {
-      const row = await db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get();
-      return row ? row.c : 0;
+      const row = await db.get(`SELECT COUNT(*) AS c FROM ${table}`);
+      return row ? Number(row.c) : 0;
     };
     rag.documents = await count("documents");
     rag.sections = await count("sections");
@@ -550,7 +568,7 @@ export async function memoryInfo(_args = {}, ctx = {}) {
   const lines = [
     `Version: ${version}`,
     `MEMORY_DIR: ${MEMORY_DIR}`,
-    `SQLite DB: ${dbPath}`,
+    `PostgreSQL: ${pgDisplay}`,
     `Global store: ${globalFile}`,
     `Project store: ${projectFile || "not applicable (outside Git)"}`,
     `Project stores: ${stores.length}`,

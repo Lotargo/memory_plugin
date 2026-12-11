@@ -23,8 +23,8 @@ try{
   if(process.argv.includes('--serve'))await new Promise(resolveDone=>{process.stdin.resume();process.stdin.on('data',async bytes=>{
     const command=bytes.toString().trim();
     if(command==='conflict'){await writeMemory(f.a,[...(await readMemory(f.a)),`- [2026-10-05 00:00] Concurrent ${Date.now()} <!-- id:race-${Date.now()}, kind:fact -->`]);console.log('Fixture Notebook changed');}
-    if(command==='readback')console.log(JSON.stringify({documents:f.db.localDb.prepare('SELECT count(*) n FROM documents').get().n,notebookCount:(await readMemory(f.a)).length,receipts:(await ragMaintenanceRequest({action:'status'})).receipts.length}));
+    if(command==='readback')console.log(JSON.stringify({documents:(await f.db.get('SELECT count(*) n FROM documents')).n,notebookCount:(await readMemory(f.a)).length,receipts:(await ragMaintenanceRequest({action:'status'})).receipts.length}));
     if(command==='stop'){process.stdin.pause();resolveDone();}
   });process.once('SIGINT',resolveDone);process.once('SIGTERM',resolveDone);});
   else console.log('PASS isolated RAG UI fixture');
-}finally{if(app)await app.close();closeDatabase();if(!resolve(root).startsWith(resolve(tmpdir())))throw new Error('Unsafe fixture cleanup target');fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}
+}finally{if(app)await app.close();await closeDatabase();if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}if(!resolve(root).startsWith(resolve(tmpdir())))throw new Error('Unsafe fixture cleanup target');fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}

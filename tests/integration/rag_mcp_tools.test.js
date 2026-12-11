@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -321,9 +320,11 @@ export async function runRagMcpToolsTests() {
       })
     );
     assert.ok(updateLinkedFact.includes("doc link(s) updated"), updateLinkedFact);
-    const graphDb = new DatabaseSync(join(MEMORY_DIR, "storage", "memory.sqlite"));
-    const linkEdges = graphDb.prepare("SELECT source_id FROM graph_edges WHERE metadata_json LIKE '%linkId%'").all();
-    graphDb.close();
+    const { getPgDatabase, resolveSchemaName, closePgDatabase } = await import("../../mcp-server/db/pg_database.js");
+    const graphSchema = process.env.MEMORY_PG_TEST_URL ? resolveSchemaName(MEMORY_DIR) : "public";
+    const graphDb = await getPgDatabase(null, { memoryDir: MEMORY_DIR, schema: graphSchema, skipReadyCheck: true });
+    const linkEdges = await graphDb.all("SELECT source_id FROM graph_edges WHERE metadata_json LIKE '%linkId%'");
+    await closePgDatabase();
     assert.ok(linkEdges.some((edge) => edge.source_id.includes(updatedFactText.substring(0, 30))), JSON.stringify(linkEdges));
     assert.ok(!linkEdges.some((edge) => edge.source_id.includes("Use RSF fusion for all searches".substring(0, 30))), JSON.stringify(linkEdges));
     ok("update_fact: refreshes knowledge link and graph projection");
@@ -483,6 +484,14 @@ export async function runRagMcpToolsTests() {
         if (child.exitCode !== null) res();
         else child.once("exit", res);
       });
+    } catch (e) {}
+    try {
+      const { closePgDatabase } = await import("../../mcp-server/db/pg_database.js");
+      await closePgDatabase();
+      if (!process.env.MEMORY_PG_TEST_URL) {
+        const { stopPgRuntime } = await import("../../mcp-server/db/pg_runtime.js");
+        await stopPgRuntime({ memoryDir: MEMORY_DIR }).catch(() => {});
+      }
     } catch (e) {}
     try {
       rmSync(temp, { recursive: true, force: true });

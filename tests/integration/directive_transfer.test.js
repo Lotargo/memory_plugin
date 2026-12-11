@@ -40,18 +40,18 @@ try {
   await memory.writeMemory(b, [line('Target', 'Existing target fact', 'same', 'kind:fact')]);
   await memory.writeMemory(c, [line('Other', 'Unrelated other project', 'same')]);
   await memory.writeMemory('global', [line('Global', 'Global instruction unchanged', 'global')]);
-  const db = await getDatabase(), sql = db.localDb;
+  const db = await getDatabase();
   let request = await input(a, b, 'id:same');
   await assert.rejects(transfer({ ...request, action: 'preview' }), { code: 'MIGRATION_REQUIRED' });
   const doc = await ingestDocument({ content: '# Evidence\n\nSaved lines for this rule.', path: 'transfer-evidence', title: 'Shared evidence', projectScope: a, generateEmbeddings: false });
-  sql.prepare('INSERT INTO document_scopes (doc_id,scope_key,created_at) VALUES (?,?,?)').run(doc.docId, c, Date.now());
+  await db.run('INSERT INTO document_scopes (doc_id, scope_key, created_at) VALUES ($1, $2, $3)', [doc.docId, c, Date.now()]);
   await migrateKnowledge();
   const linkRequest = { scopeKey: a, operation: 'create', fields: { factRef: 'id:same', docId: doc.docId, startLine: 3, endLine: 3, relationType: 'SUPPORTS' } };
   const linkPreview = await manageKnowledgeLinks({ ...linkRequest, action: 'preview' });
   const link = await manageKnowledgeLinks({ ...linkRequest, action: 'apply', previewToken: linkPreview.previewToken });
   const legacyNode = `fact:${a}:${'**Directive** — Preserve scoped evidence'.slice(0, 30)}`;
-  sql.prepare('INSERT INTO graph_edges (source_id,target_id,relation_type,metadata_json,created_at) VALUES (?,?,?,?,?)')
-    .run(legacyNode, `${doc.docId}:L3-3`, 'SUPPORTS', JSON.stringify({ linkId: link.linkId }), Date.now());
+  await db.run('INSERT INTO graph_edges (source_id, target_id, relation_type, metadata_json, created_at) VALUES ($1, $2, $3, $4, $5)',
+    [legacyNode, `${doc.docId}:L3-3`, 'SUPPORTS', JSON.stringify({ linkId: link.linkId }), Date.now()]);
   const beforeA = fs.readFileSync(memory.storeFilePath(a), 'utf8'), beforeB = fs.readFileSync(memory.storeFilePath(b), 'utf8');
   const beforeC = fs.readFileSync(memory.storeFilePath(c), 'utf8');
   request = await input(a, b, 'id:same');
@@ -69,7 +69,7 @@ try {
   await assert.rejects(transfer({ ...request, action: 'apply', previewToken: preview.previewToken, confirm: true }), { code: 'CONFIRMATION' });
   await assert.rejects(transfer({ ...request, shareSources: false, action: 'apply', previewToken: preview.previewToken, confirm: true }), { code: 'CONFLICT' });
   // A source revision change without altered Notebook bytes invalidates approval.
-  sql.prepare('UPDATE documents SET title=? WHERE id=?').run('Changed evidence title', doc.docId);
+  await db.run('UPDATE documents SET title = $1 WHERE id = $2', ['Changed evidence title', doc.docId]);
   await assert.rejects(transfer({ ...request, action: 'apply', previewToken: preview.previewToken, confirm: true, confirmShare: true }), { code: 'CONFLICT' });
   assert.equal(fs.readFileSync(memory.storeFilePath(a), 'utf8'), beforeA);
   request = await input(a, b, 'id:same', { shareSources: true });
@@ -84,11 +84,11 @@ try {
   assert.equal(moved.date, '2026-10-01'); assert.equal(moved.time, '10:00');
   assert.deepEqual(moved.meta, { ...factMeta(rule), id: preview.idChange.to });
   assert.equal(moved.links[0].status, 'valid'); assert.equal(moved.links[0].startLine, 3);
-  assert.equal(sql.prepare('SELECT fact_key FROM knowledge_links WHERE id=?').get(link.linkId).fact_key, b);
-  assert.deepEqual(sql.prepare('SELECT scope_key FROM document_scopes WHERE doc_id=? ORDER BY scope_key').all(doc.docId).map(item => item.scope_key), [a, b, c]);
-  assert.ok(sql.prepare('SELECT source_id FROM graph_edges WHERE source_id=?').get(factNode(b, moved.id)));
-  assert.equal(sql.prepare('SELECT source_id FROM graph_edges WHERE source_id=?').get(factNode(a, 'same')), undefined);
-  assert.equal(sql.prepare('SELECT source_id FROM graph_edges WHERE source_id=?').get(legacyNode), undefined, 'owned legacy title/body projection removed');
+  assert.equal((await db.get('SELECT fact_key FROM knowledge_links WHERE id = $1', [link.linkId])).fact_key, b);
+  assert.deepEqual((await db.all('SELECT scope_key FROM document_scopes WHERE doc_id = $1 ORDER BY scope_key', [doc.docId])).map(item => item.scope_key), [a, b, c]);
+  assert.ok(await db.get('SELECT source_id FROM graph_edges WHERE source_id = $1', [factNode(b, moved.id)]));
+  assert.equal(await db.get('SELECT source_id FROM graph_edges WHERE source_id = $1', [factNode(a, 'same')]), undefined);
+  assert.equal(await db.get('SELECT source_id FROM graph_edges WHERE source_id = $1', [legacyNode]), undefined, 'owned legacy title/body projection removed');
   assert.equal(fs.readFileSync(memory.storeFilePath(c), 'utf8'), beforeC);
   assert.match(await recallFacts({ scope: 'project', project: b }), /Preserve scoped evidence/);
   await assert.rejects(transfer({ ...request, action: 'apply', previewToken: preview.previewToken, confirm: true, confirmShare: true }), { code: 'CONFLICT' }, 'no automatic replay onto another row');
@@ -104,7 +104,7 @@ try {
   await memory.writeMemory(d, [...await memory.readMemory(d), line('Referenced', 'Referenced rule', 'next')]);
   preview = await transfer({ ...await input(d, a, 'id:next'), action: 'preview' });
   assert.ok(preview.conflicts.some(item => item.reason === 'replacement-history'));
-  sql.prepare('INSERT INTO graph_edges (source_id,target_id,relation_type,metadata_json,created_at) VALUES (?,?,?,?,?)').run(factNode(d, 'dupe'), 'manual-node', 'CUSTOM', '{}', Date.now());
+  await db.run('INSERT INTO graph_edges (source_id, target_id, relation_type, metadata_json, created_at) VALUES ($1, $2, $3, $4, $5)', [factNode(d, 'dupe'), 'manual-node', 'CUSTOM', '{}', Date.now()]);
   preview = await transfer({ ...await input(d, a, 'id:dupe'), action: 'preview' });
   assert.ok(preview.conflicts.some(item => item.reason === 'independent-graph-edges'));
 
@@ -115,7 +115,7 @@ try {
   await memory.writeMemory(a, [...await memory.readMemory(a), line('Concurrent', 'Concurrent target insertion', 'insert')]);
   await assert.rejects(transfer({ ...request, action: 'apply', previewToken: preview.previewToken, confirm: true }), { code: 'CONFLICT' });
   request = await input(b, a, result.ref); preview = await transfer({ ...request, action: 'preview' });
-  sql.prepare('UPDATE knowledge_links SET relation_type=? WHERE id=?').run('REFERS_TO', link.linkId);
+  await db.run('UPDATE knowledge_links SET relation_type = $1 WHERE id = $2', ['REFERS_TO', link.linkId]);
   await assert.rejects(transfer({ ...request, action: 'apply', previewToken: preview.previewToken, confirm: true }), { code: 'CONFLICT' });
 
   // Late legacy rows retain metadata and are addressed by their scoped position.
@@ -142,13 +142,20 @@ try {
   request = await input('global', b, globalMoved.ref); preview = await transfer({ ...request, action: 'preview' });
   const priorGlobal = fs.readFileSync(memory.storeFilePath('global'), 'utf8');
   const priorTarget = fs.readFileSync(memory.storeFilePath(b), 'utf8');
-  sql.exec(`CREATE TRIGGER transfer_fail BEFORE UPDATE OF fact_key ON knowledge_links BEGIN SELECT RAISE(ABORT, 'transfer SQL failure'); END;`);
+  await db.exec(`
+    CREATE OR REPLACE FUNCTION test_transfer_fail_fn() RETURNS TRIGGER AS $$
+    BEGIN
+      RAISE EXCEPTION 'transfer SQL failure';
+    END;
+    $$ LANGUAGE plpgsql;
+    CREATE TRIGGER transfer_fail BEFORE UPDATE OF fact_key ON knowledge_links FOR EACH ROW EXECUTE FUNCTION test_transfer_fail_fn();
+  `);
   await assert.rejects(transfer({ ...request, action: 'apply', previewToken: preview.previewToken, confirm: true }), /transfer SQL failure/);
   assert.equal(fs.readFileSync(memory.storeFilePath('global'), 'utf8'), priorGlobal);
   assert.equal(fs.readFileSync(memory.storeFilePath(b), 'utf8'), priorTarget);
-  assert.equal(sql.prepare('SELECT fact_key FROM knowledge_links WHERE id=?').get(link.linkId).fact_key, 'global');
+  assert.equal((await db.get('SELECT fact_key FROM knowledge_links WHERE id = $1', [link.linkId])).fact_key, 'global');
   assert.equal(fs.existsSync(join(memory.MEMORY_DIR, '.knowledge-journal.json')), false);
-  sql.exec('DROP TRIGGER transfer_fail');
+  await db.exec('DROP TRIGGER IF EXISTS transfer_fail ON knowledge_links; DROP FUNCTION IF EXISTS test_transfer_fail_fn();');
 
   // A real process exit after SQL commit/one file publication recovers both files.
   for (const publishFirst of [false, true]) {
@@ -235,6 +242,6 @@ try {
   console.log('PASS directive transfer: two versions, metadata/legacy IDs, conflicts, scoped links/graph, explicit sharing, verified backups, SQL rollback, process-exit recovery, partial persona sync, HTTP guards and zero network.');
 } finally {
   globalThis.fetch = nativeFetch;
-  if (app) await app.close(); closeDatabase();
+  if (app) await app.close(); await closeDatabase();
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -132,7 +132,7 @@ export function registerMemoryTools(server) {
     "memory_info",
     {
       description:
-        "Show memory storage paths (store file locations, MEMORY_DIR, SQLite DB), fact counts, " +
+        "Show memory storage paths (Notebook files, MEMORY_DIR, PostgreSQL), fact counts, " +
         "Knowledge Base stats, and the installed package version.",
       inputSchema: z.object({
         directory: optStr().describe("Optional workspace/project directory path to inspect (default: current directory)"),

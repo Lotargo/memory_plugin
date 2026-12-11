@@ -199,9 +199,9 @@ export async function runAuditUnitTests() {
     customBlobDir: TEST_BLOB_DIR,
   });
 
-  const beforeRow = await reindexDb.prepare("SELECT COUNT(*) as cnt, COALESCE(SUM(LENGTH(vector)),0) as bytes FROM micro_chunks WHERE doc_id = ?").get(reIng.docId);
+  const beforeRow = await reindexDb.get("SELECT COUNT(*) as cnt, COALESCE(SUM(octet_length(vector)),0) as bytes FROM micro_chunks WHERE doc_id = $1", [reIng.docId]);
   assert.ok(beforeRow.cnt > 0, "Reindex test doc has chunks");
-  assert.strictEqual(beforeRow.bytes, 0, "generateEmbeddings:false stores empty vectors");
+  assert.strictEqual(Number(beforeRow.bytes), 0, "generateEmbeddings:false stores empty vectors");
 
   const fakeEmbed = async (texts) => texts.map(() => new Float32Array(8).fill(0.01));
   const res1 = await reindexEmbeddings({
@@ -210,13 +210,13 @@ export async function runAuditUnitTests() {
     embedFn: fakeEmbed,
     customDb: reindexDb,
   });
-  assert.strictEqual(res1.reindexed, beforeRow.cnt, "Re-index processes every stored chunk");
+  assert.strictEqual(res1.reindexed, Number(beforeRow.cnt), "Re-index processes every stored chunk");
   assert.strictEqual(res1.dimension, 8, "Re-index reports target dimension");
 
-  const afterRow1 = await reindexDb.prepare("SELECT COUNT(*) as cnt, COALESCE(SUM(LENGTH(vector)),0) as bytes FROM micro_chunks WHERE doc_id = ?").get(reIng.docId);
-  assert.strictEqual(afterRow1.bytes, beforeRow.cnt * 32, "Vectors updated to 8-dim (32 bytes each)");
+  const afterRow1 = await reindexDb.get("SELECT COUNT(*) as cnt, COALESCE(SUM(octet_length(vector)),0) as bytes FROM micro_chunks WHERE doc_id = $1", [reIng.docId]);
+  assert.strictEqual(Number(afterRow1.bytes), Number(beforeRow.cnt) * 32, "Vectors updated to 8-dim (32 bytes each)");
 
-  const docStill = await reindexDb.prepare("SELECT id, title FROM documents WHERE id = ?").get(reIng.docId);
+  const docStill = await reindexDb.get("SELECT id, title FROM documents WHERE id = $1", [reIng.docId]);
   assert.ok(docStill && docStill.title === "Reindex Doc", "Document preserved after re-index");
 
   const res2 = await reindexEmbeddings({
@@ -225,23 +225,21 @@ export async function runAuditUnitTests() {
     embedFn: async (texts) => texts.map(() => new Float32Array(16).fill(0.02)),
     customDb: reindexDb,
   });
-  assert.strictEqual(res2.reindexed, beforeRow.cnt, "Second re-index re-embeds the same chunks");
-  const afterRow2 = await reindexDb.prepare("SELECT COALESCE(SUM(LENGTH(vector)),0) as bytes FROM micro_chunks WHERE doc_id = ?").get(reIng.docId);
-  assert.strictEqual(afterRow2.bytes, beforeRow.cnt * 64, "Vectors updated to 16-dim (64 bytes each)");
+  assert.strictEqual(res2.reindexed, Number(beforeRow.cnt), "Second re-index re-embeds the same chunks");
+  const afterRow2 = await reindexDb.get("SELECT COALESCE(SUM(octet_length(vector)),0) as bytes FROM micro_chunks WHERE doc_id = $1", [reIng.docId]);
+  assert.strictEqual(Number(afterRow2.bytes), Number(beforeRow.cnt) * 64, "Vectors updated to 16-dim (64 bytes each)");
   console.log("   [PASS] reindexEmbeddings re-embedding OK");
 
-  // 12. Regression: vector BLOBs must survive the driver round-trip.
-  // node:sqlite returns BLOBs as Uint8Array (NOT Buffer). A Buffer.isBuffer()
-  // gate in vectorSearch silently dropped every row and made vector search
-  // return zero hits while BM25 kept working.
-  console.log("12. Testing vector BLOB round-trip (Uint8Array from node:sqlite)...");
-  const storedVec = await reindexDb
-    .prepare("SELECT vector FROM micro_chunks WHERE doc_id = ? LIMIT 1")
-    .get(reIng.docId);
+  // 12. Regression: vector binary values must survive the driver round-trip.
+  console.log("12. Testing vector binary round-trip...");
+  const storedVec = await reindexDb.get(
+    "SELECT vector FROM micro_chunks WHERE doc_id = $1 LIMIT 1",
+    [reIng.docId]
+  );
   assert.ok(storedVec && storedVec.vector, "stored vector column is present");
   assert.ok(
     storedVec.vector instanceof Uint8Array,
-    "driver returns the BLOB as a Uint8Array — do not gate on Buffer.isBuffer()"
+    "driver returns the binary vector as a Uint8Array/Buffer"
   );
 
   const normalized = toVectorBytes(storedVec.vector);
@@ -274,9 +272,9 @@ export async function runAuditUnitTests() {
 
   // Cleanup: close every SQLite handle first, otherwise Windows keeps the files
   // locked and leaves an empty %TEMP% directory behind.
-  try { db.close(); } catch {}
-  try { reindexDb.close(); } catch {}
-  try { closeDatabase(); } catch {}
+  try { await db.close(); } catch {}
+  try { await reindexDb.close(); } catch {}
+  try { await closeDatabase(); } catch {}
   try {
     rmSync(TEST_DIR, { recursive: true, force: true });
   } catch {}

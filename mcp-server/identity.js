@@ -101,52 +101,63 @@ export async function resolveProjectIdentity(dir) {
   return result;
 }
 
-// Registry SQLite API
+// Registry PostgreSQL API
 
 export async function upsertIdentity(db, { key, name, primaryRemote }) {
-  await db.prepare(`
-    INSERT INTO project_identities (key, name, primary_remote, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET name = excluded.name, primary_remote = excluded.primary_remote, updated_at = excluded.updated_at;
-  `).run(key, name, primaryRemote || null, Date.now(), Date.now());
+  const now = Date.now();
+  await db.run(
+    `INSERT INTO project_identities (key, name, primary_remote, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (key) DO UPDATE SET
+       name = EXCLUDED.name,
+       primary_remote = EXCLUDED.primary_remote,
+       updated_at = EXCLUDED.updated_at`,
+    [key, name, primaryRemote || null, now, now]
+  );
 }
 
 export async function registerAlias(db, { alias, identityKey, kind }) {
-  await db.prepare(`
-    INSERT INTO project_aliases (alias, identity_key, kind, created_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(alias) DO UPDATE SET identity_key = excluded.identity_key, kind = excluded.kind;
-  `).run(alias, identityKey, kind, Date.now());
+  await db.run(
+    `INSERT INTO project_aliases (alias, identity_key, kind, created_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (alias) DO UPDATE SET
+       identity_key = EXCLUDED.identity_key,
+       kind = EXCLUDED.kind`,
+    [alias, identityKey, kind, Date.now()]
+  );
 }
 
 export async function unregisterAlias(db, alias) {
-  await db.prepare("DELETE FROM project_aliases WHERE alias = ?;").run(alias);
+  await db.run("DELETE FROM project_aliases WHERE alias = $1", [alias]);
 }
 
 export async function lookupByCandidates(db, candidates) {
   if (!candidates || !candidates.length) return null;
-  const placeholders = candidates.map(() => "?").join(",");
-  const row = await db.prepare(`
-    SELECT identity_key FROM project_aliases
-    WHERE alias IN (${placeholders})
-    LIMIT 1;
-  `).get(...candidates);
+  const row = await db.get(
+    `SELECT identity_key FROM project_aliases
+     WHERE alias = ANY($1::text[])
+     LIMIT 1`,
+    [candidates]
+  );
   return row ? row.identity_key : null;
 }
 
 export async function listIdentities(db) {
-  const rows = await db.prepare("SELECT * FROM project_identities ORDER BY updated_at DESC;").all();
+  const rows = await db.all("SELECT * FROM project_identities ORDER BY updated_at DESC");
   const res = [];
   for (const row of rows) {
-    const aliases = await db.prepare("SELECT alias, kind FROM project_aliases WHERE identity_key = ?;").all(row.key);
+    const aliases = await db.all(
+      "SELECT alias, kind FROM project_aliases WHERE identity_key = $1",
+      [row.key]
+    );
     res.push({
       ...row,
-      aliases: aliases.map((a) => ({ alias: a.alias, kind: a.kind }))
+      aliases: aliases.map((a) => ({ alias: a.alias, kind: a.kind })),
     });
   }
   return res;
 }
 
 export async function removeIdentity(db, key) {
-  await db.prepare("DELETE FROM project_identities WHERE key = ?;").run(key);
+  await db.run("DELETE FROM project_identities WHERE key = $1", [key]);
 }

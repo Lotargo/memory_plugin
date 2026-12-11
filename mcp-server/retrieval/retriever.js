@@ -1,11 +1,17 @@
 import { getDatabase } from "../db/database.js";
-import { embedText, embedBatch, cosineSimilarity, rerankHits } from "../ml/model_manager.js";
+import { normalizeBigIntForJson, runBoundedRead } from "../db/pg_database.js";
+import { embedText, embedBatch, rerankHits } from "../ml/model_manager.js";
 import { getConfig } from "../config/config_manager.js";
+import { floatArrayToVectorLiteral } from "../db/pg_vectors.js";
+
+function extractLexicalTerms(query) {
+  if (!query) return [];
+  const cleaned = String(query).replace(/[^a-zA-Z0-9_\u0400-\u04FF\s]/g, " ").trim();
+  return cleaned.split(/\s+/).filter((w) => w.length > 0);
+}
 
 export function sanitizeFtsQuery(query) {
-  if (!query) return "";
-  const cleaned = query.replace(/[^a-zA-Z0-9_\u0400-\u04FF\s]/g, " ").trim();
-  const words = cleaned.split(/\s+/).filter((w) => w.length > 0);
+  const words = extractLexicalTerms(query);
   if (words.length === 0) return "";
   return words.join(" OR ");
 }
@@ -33,44 +39,66 @@ function normalizeRetrievedTags(tags) {
 }
 
 export async function bm25Search(db, query, limit = 30, scopeKeys = null) {
-  const ftsQuery = sanitizeFtsQuery(query);
-  if (!ftsQuery) return [];
+  const terms = extractLexicalTerms(query);
+  if (terms.length === 0) return [];
 
-  try {
-    const scoped = Array.isArray(scopeKeys) && scopeKeys.length > 0;
-    const scopeClause = scoped
-      ? `AND EXISTS (
-          SELECT 1 FROM micro_chunks scoped_m
-          JOIN document_scopes scoped_ds ON scoped_ds.doc_id = scoped_m.doc_id
-          WHERE scoped_m.id = micro_chunks_fts.id
-            AND scoped_ds.scope_key IN (${scopeKeys.map(() => "?").join(",")})
-        )`
-      : "";
-    const stmt = db.prepare(`
-      SELECT id, content, breadcrumbs, rank
-      FROM micro_chunks_fts
-      WHERE micro_chunks_fts MATCH ?
-      ${scopeClause}
-      ORDER BY rank
-      LIMIT ?;
-    `);
-    const rows = await stmt.all(ftsQuery, ...(scoped ? scopeKeys : []), limit);
-    return rows.map((r, i) => ({
-      id: r.id,
-      content: r.content,
-      breadcrumbs: r.breadcrumbs,
-      bm25_rank: i + 1,
-      fts_rank: r.rank,
-    }));
-  } catch (err) {
-    console.warn("FTS5 query execution failed:", err.message);
-    return [];
+  const scoped = Array.isArray(scopeKeys) && scopeKeys.length > 0;
+  const params = [terms];
+  let scopeClause = "";
+  if (scoped) {
+    params.push(scopeKeys);
+    scopeClause = `AND EXISTS (
+      SELECT 1 FROM document_scopes scoped_ds
+      WHERE scoped_ds.doc_id = m.doc_id
+        AND scoped_ds.scope_key = ANY($2::text[])
+    )`;
   }
+  params.push(Math.max(1, Number(limit) || 30));
+  const limitIdx = params.length;
+
+  const rows = await db.all(
+    `WITH q AS (
+       SELECT
+         (SELECT string_agg('(' || q_txt || ')', ' | ') FROM (
+           SELECT nullif(plainto_tsquery('russian', w)::text, '') AS q_txt
+           FROM unnest($1::text[]) AS w
+         ) t WHERE q_txt IS NOT NULL)::tsquery AS q_ru,
+         (SELECT string_agg('(' || q_txt || ')', ' | ') FROM (
+           SELECT nullif(plainto_tsquery('english', w)::text, '') AS q_txt
+           FROM unnest($1::text[]) AS w
+         ) t WHERE q_txt IS NOT NULL)::tsquery AS q_en
+     )
+     SELECT
+       m.id,
+       m.content,
+       COALESCE(NULLIF(m.breadcrumbs, ''), s.breadcrumbs, '') AS breadcrumbs,
+       GREATEST(
+         CASE WHEN q.q_ru IS NOT NULL THEN ts_rank_cd(m.fts_ru, q.q_ru, 32) ELSE 0 END,
+         CASE WHEN q.q_en IS NOT NULL THEN ts_rank_cd(m.fts_en, q.q_en, 32) ELSE 0 END
+       ) AS raw_rank
+     FROM micro_chunks m
+     LEFT JOIN sections s ON s.id = m.section_id AND s.doc_id = m.doc_id
+     CROSS JOIN q
+     WHERE (
+       (q.q_ru IS NOT NULL AND m.fts_ru @@ q.q_ru)
+       OR (q.q_en IS NOT NULL AND m.fts_en @@ q.q_en)
+     )
+     ${scopeClause}
+     ORDER BY raw_rank DESC, m.id ASC
+     LIMIT $${limitIdx};`,
+    params
+  );
+  return rows.map((r, i) => ({
+    id: r.id,
+    content: r.content,
+    breadcrumbs: r.breadcrumbs,
+    bm25_rank: i + 1,
+    fts_rank: -Number(r.raw_rank || 0),
+  }));
 }
 
 // Normalize whatever the active driver hands back for a BLOB column into a
-// Uint8Array view. node:sqlite -> Uint8Array, Turso/libsql -> base64 string or
-// a serialized {type:"Buffer",data:[...]} object, better-sqlite3 -> Buffer.
+// Uint8Array view. Keep null/undefined as null for unit test contracts.
 export function toVectorBytes(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === "string") return new Uint8Array(Buffer.from(value, "base64"));
@@ -86,66 +114,97 @@ export async function vectorSearch(db, queryVector, limit = 30, minSim = 0.25, s
   if (!queryVector || queryVector.length === 0) return [];
 
   const vectorDim = queryVector.length;
-  const tempBuf = new ArrayBuffer(vectorDim * 4);
-  const tempView = new Uint8Array(tempBuf);
-  const tempVec = new Float32Array(tempBuf);
+  if (!Number.isInteger(vectorDim) || vectorDim < 1) return [];
 
-  const scanLimit = scanLimitOverride === null ? Number(getConfig().vectorScanLimit) || 0 : Number(scanLimitOverride);
+  let queryLiteral;
+  try {
+    queryLiteral = floatArrayToVectorLiteral(queryVector);
+  } catch {
+    return [];
+  }
+
+  const activeConfig = getConfig();
+  const expectedModel = queryModel || activeConfig.embeddingModel || "Xenova/multilingual-e5-small";
+  const scanLimit = scanLimitOverride === null ? Number(activeConfig.vectorScanLimit) || 0 : Number(scanLimitOverride);
   const scoped = Array.isArray(scopeKeys) && scopeKeys.length > 0;
-  const scopeClause = scoped
-    ? `WHERE EXISTS (
-        SELECT 1 FROM document_scopes scoped_ds
-        WHERE scoped_ds.doc_id = m.doc_id
-          AND scoped_ds.scope_key IN (${scopeKeys.map(() => "?").join(",")})
-      )`
-    : "";
-  const scanSql = scanLimit > 0
-    ? `
-      SELECT m.id, m.section_id, m.doc_id, m.content, m.vector, s.breadcrumbs, d.metadata_json
-      FROM micro_chunks m
-      JOIN sections s ON m.section_id = s.id AND s.doc_id = m.doc_id
-      JOIN documents d ON d.id = m.doc_id
-      ${scopeClause}
-      LIMIT ?;
-    `
-    : `
-      SELECT m.id, m.section_id, m.doc_id, m.content, m.vector, s.breadcrumbs, d.metadata_json
-      FROM micro_chunks m
-      JOIN sections s ON m.section_id = s.id AND s.doc_id = m.doc_id
-      JOIN documents d ON d.id = m.doc_id
-      ${scopeClause};
-    `;
 
-  const stmt = db.prepare(scanSql);
-  const scopeParams = scoped ? scopeKeys : [];
-  const rows = scanLimit > 0 ? await stmt.all(...scopeParams, scanLimit) : await stmt.all(...scopeParams);
-  const scored = [];
-  for (const r of rows) {
-    const provenance = parseDocumentMetadata(r.metadata_json).embedding_provenance;
-    if (provenance && (provenance.model !== (queryModel || getConfig().embeddingModel || 'Xenova/multilingual-e5-small') || provenance.dimension !== vectorDim)) continue;
-    // node:sqlite returns BLOBs as plain Uint8Array (NOT Buffer), the Turso
-    // client may return base64 strings or {type:"Buffer",data:[...]}.
-    // A Buffer.isBuffer() gate here silently dropped every local row and made
-    // vector search return zero hits.
-    const vecSub = toVectorBytes(r.vector);
-    if (!vecSub || vecSub.byteLength !== vectorDim * 4) continue;
-    tempView.set(vecSub.subarray(0, vectorDim * 4));
+  const distExpr = vectorDim <= 2000
+    ? `(m.embedding::vector(${vectorDim})) <=> ($1::vector(${vectorDim}))`
+    : `m.embedding <=> $1::vector`;
 
-    const sim = cosineSimilarity(queryVector, tempVec);
-    if (!isNaN(sim) && sim >= minSim) {
-      scored.push({
-        id: r.id,
-        section_id: r.section_id,
-        doc_id: r.doc_id,
-        content: r.content,
-        breadcrumbs: r.breadcrumbs,
-        cosine_sim: sim,
-      });
+  const baseParams = [queryLiteral];
+  let scopeClause = "";
+  if (scoped) {
+    baseParams.push(scopeKeys);
+    scopeClause = `AND EXISTS (
+      SELECT 1 FROM document_scopes scoped_ds
+      WHERE scoped_ds.doc_id = m.doc_id
+        AND scoped_ds.scope_key = ANY($2::text[])
+    )`;
+  }
+
+  const runVectorQuery = async (fetchLimit) => {
+    const params = [...baseParams, fetchLimit];
+    const limitIdx = params.length;
+    return db.all(
+      `SELECT
+         m.id,
+         m.section_id,
+         m.doc_id,
+         m.content,
+         COALESCE(NULLIF(m.breadcrumbs, ''), s.breadcrumbs, '') AS breadcrumbs,
+         d.metadata_json,
+         (1 - (${distExpr})) AS cosine_sim
+       FROM micro_chunks m
+       JOIN sections s ON m.section_id = s.id AND s.doc_id = m.doc_id
+       JOIN documents d ON d.id = m.doc_id
+       WHERE m.embedding IS NOT NULL
+         AND vector_dims(m.embedding) = ${vectorDim}
+         ${scopeClause}
+       ORDER BY ${distExpr} ASC
+       LIMIT $${limitIdx};`,
+      params
+    );
+  };
+
+  const filterRows = (rows) => {
+    const scored = [];
+    let skippedByProvenance = 0;
+    for (const r of rows) {
+      const provenance = parseDocumentMetadata(r.metadata_json).embedding_provenance;
+      if (provenance && (provenance.model !== expectedModel || provenance.dimension !== vectorDim)) {
+        skippedByProvenance++;
+        continue;
+      }
+      const rawSim = Number(r.cosine_sim);
+      if (!Number.isFinite(rawSim)) continue;
+      const sim = Math.max(-1, Math.min(1, rawSim));
+      if (sim >= minSim) {
+        scored.push({
+          id: r.id,
+          section_id: r.section_id,
+          doc_id: r.doc_id,
+          content: r.content,
+          breadcrumbs: r.breadcrumbs,
+          cosine_sim: sim,
+        });
+      }
     }
+    return { scored, skippedByProvenance };
+  };
+
+  const targetLimit = Math.max(1, Number(limit) || 30);
+  const initialLimit = scanLimit > 0 ? scanLimit : Math.max(targetLimit * 5, 200);
+  let rows = await runVectorQuery(initialLimit);
+  let { scored, skippedByProvenance } = filterRows(rows);
+
+  if (rows.length === initialLimit && scanLimit === 0 && skippedByProvenance > 0 && scored.length < targetLimit) {
+    rows = await runVectorQuery(10000);
+    ({ scored } = filterRows(rows));
   }
 
   scored.sort((a, b) => b.cosine_sim - a.cosine_sim);
-  const top = scored.slice(0, limit);
+  const top = scored.slice(0, targetLimit);
 
   return top.map((item, idx) => ({
     ...item,
@@ -374,190 +433,212 @@ export async function hybridQuery({
   const useRerankerTopN = rerankerTopN !== null && rerankerTopN !== undefined ? rerankerTopN : (activeConfig.rerankerTopN ?? 20);
   const usePolicyExpansion = policyExpansion !== null && policyExpansion !== undefined ? policyExpansion : (activeConfig.policyExpansion ?? true);
 
-  // Resolve query vector: use precomputed (from batch) or embed on demand
-  const getQueryVector = async () => {
-    if (_precomputedVector) return _precomputedVector;
-    return await embedText(query, true, embModel, null, instruction);
-  };
+  // Precompute query embedding BEFORE opening the REPEATABLE READ database snapshot
+  // so local ONNX inference never holds a PostgreSQL transaction/client open.
+  const needsDense =
+    generateEmbeddings !== false &&
+    (algo === "semantic_only" ||
+      algo === "vector_only" ||
+      algo === "rrf" ||
+      (algo !== "lexical_only" && algo !== "bm25_only"));
+  const queryVector = needsDense
+    ? _precomputedVector || (await embedText(query, true, embModel, null, instruction))
+    : null;
 
-  let fusedHits = [];
+  const runSearch = async (exec) => {
+    let fusedHits = [];
 
-  if (algo === "lexical_only" || algo === "bm25_only") {
-    const bm25Hits = await bm25Search(db, query, limit * 4, scopeKeys);
-    fusedHits = bm25Hits.map((hit) => ({
-      ...hit,
-      score: 1.0 / hit.bm25_rank,
-    }));
-  } else if (algo === "semantic_only" || algo === "vector_only") {
-    const queryVector = await getQueryVector();
-    const vectorHits = await vectorSearch(db, queryVector, limit * 4, 0.10, scopeKeys, embModel, vectorScanLimit);
-    fusedHits = vectorHits.map((hit) => ({
-      ...hit,
-      score: hit.cosine_sim,
-    }));
-  } else if (algo === "rrf") {
-    const bm25Hits = await bm25Search(db, query, 30, scopeKeys);
-    const queryVector = await getQueryVector();
-    const vectorHits = await vectorSearch(db, queryVector, 30, 0.10, scopeKeys, embModel, vectorScanLimit);
-    fusedHits = rrfFusion(bm25Hits, vectorHits, 60, scoreThreshold);
-  } else {
-    // Default: RSF
-    const bm25Hits = await bm25Search(db, query, 30, scopeKeys);
-    const queryVector = await getQueryVector();
-    const vectorHits = await vectorSearch(db, queryVector, 30, 0.10, scopeKeys, embModel, vectorScanLimit);
-    fusedHits = rsfFusion(bm25Hits, vectorHits, alphaWeight, scoreThreshold);
-  }
-
-  if (useReranker && rerankModelName !== "none") {
-    fusedHits = await rerankHits(query, fusedHits, rerankModelName, { topN: useRerankerTopN });
-  }
-
-  // Parent-Child Rollup: Deduplicate hits sharing the same medium_id or section_id to prevent noise.
-  // Policy chunks (table_summary, code_signature) get a distinct parent key so they coexist
-  // with micro_chunks that share the same medium_id — otherwise BM25 would lose raw rows.
-  const parentDeduplicatedHits = [];
-  if (fusedHits.length > 0) {
-    const hitIds = fusedHits.map((h) => h.id);
-    const placeholders = hitIds.map(() => "?").join(",");
-    const rows = await db.prepare(`
-      SELECT id, medium_id, section_id, retrieval_policy, policy_source_id FROM micro_chunks WHERE id IN (${placeholders});
-    `).all(...hitIds);
-    const parentMap = new Map(rows.map((r) => [r.id, r]));
-
-    const seenParents = new Set();
-    for (const hit of fusedHits) {
-      const row = parentMap.get(hit.id);
-      const isPolicy = usePolicyExpansion && (row?.retrieval_policy === "table_summary" || row?.retrieval_policy === "code_signature");
-      const baseKey = row ? (row.medium_id || row.section_id) : hit.id;
-      const parentKey = isPolicy ? `policy:${baseKey}` : `micro:${baseKey}`;
-      if (!seenParents.has(parentKey)) {
-        seenParents.add(parentKey);
-        parentDeduplicatedHits.push({ ...hit, retrieval_policy: isPolicy ? row?.retrieval_policy : "micro_chunk", policy_source_id: isPolicy ? (row?.policy_source_id || null) : null });
-      }
+    if (algo === "lexical_only" || algo === "bm25_only") {
+      const bm25Hits = await bm25Search(exec, query, limit * 4, scopeKeys);
+      fusedHits = bm25Hits.map((hit) => ({
+        ...hit,
+        score: 1.0 / hit.bm25_rank,
+      }));
+    } else if (algo === "semantic_only" || algo === "vector_only") {
+      const vectorHits = await vectorSearch(exec, queryVector, limit * 4, 0.10, scopeKeys, embModel, vectorScanLimit);
+      fusedHits = vectorHits.map((hit) => ({
+        ...hit,
+        score: hit.cosine_sim,
+      }));
+    } else if (algo === "rrf") {
+      const bm25Hits = await bm25Search(exec, query, 30, scopeKeys);
+      const vectorHits = await vectorSearch(exec, queryVector, 30, 0.10, scopeKeys, embModel, vectorScanLimit);
+      fusedHits = rrfFusion(bm25Hits, vectorHits, 60, scoreThreshold);
+    } else {
+      // Default: RSF
+      const bm25Hits = await bm25Search(exec, query, 30, scopeKeys);
+      const vectorHits = await vectorSearch(exec, queryVector, 30, 0.10, scopeKeys, embModel, vectorScanLimit);
+      fusedHits = rsfFusion(bm25Hits, vectorHits, alphaWeight, scoreThreshold);
     }
-  }
 
-  // Policy-Based Deduplication: if multiple hits resolve to the same policy_source_id, keep only the highest-scored one
-  // When policy expansion is disabled, skip — all chunks are already treated as micro_chunk
-  const policyDeduplicatedHits = usePolicyExpansion
-    ? (() => {
-      const result = [];
-      const seenPolicySources = new Set();
-      for (const hit of parentDeduplicatedHits) {
-        if (hit.policy_source_id && (hit.retrieval_policy === "table_summary" || hit.retrieval_policy === "code_signature")) {
-          if (!seenPolicySources.has(hit.policy_source_id)) {
-            seenPolicySources.add(hit.policy_source_id);
-            result.push(hit);
-          }
-        } else {
-          result.push(hit);
+    if (useReranker && rerankModelName !== "none") {
+      fusedHits = await rerankHits(query, fusedHits, rerankModelName, { topN: useRerankerTopN });
+    }
+
+    // Parent-Child Rollup: Deduplicate hits sharing the same medium_id or section_id to prevent noise.
+    // Policy chunks (table_summary, code_signature) get a distinct parent key so they coexist
+    // with micro_chunks that share the same medium_id — otherwise BM25 would lose raw rows.
+    const parentDeduplicatedHits = [];
+    if (fusedHits.length > 0) {
+      const hitIds = fusedHits.map((h) => h.id);
+      const rows = await exec.all(
+        `SELECT id, medium_id, section_id, retrieval_policy, policy_source_id
+         FROM micro_chunks
+         WHERE id = ANY($1::text[])`,
+        [hitIds]
+      );
+      const parentMap = new Map(rows.map((r) => [r.id, r]));
+
+      const seenParents = new Set();
+      for (const hit of fusedHits) {
+        const row = parentMap.get(hit.id);
+        const isPolicy = usePolicyExpansion && (row?.retrieval_policy === "table_summary" || row?.retrieval_policy === "code_signature");
+        const baseKey = row ? (row.medium_id || row.section_id) : hit.id;
+        const parentKey = isPolicy ? `policy:${baseKey}` : `micro:${baseKey}`;
+        if (!seenParents.has(parentKey)) {
+          seenParents.add(parentKey);
+          parentDeduplicatedHits.push({ ...hit, retrieval_policy: isPolicy ? row?.retrieval_policy : "micro_chunk", policy_source_id: isPolicy ? (row?.policy_source_id || null) : null });
         }
       }
-      return result;
-    })()
-    : parentDeduplicatedHits;
+    }
 
-  const topHits = policyDeduplicatedHits.slice(0, limit);
-  const results = [];
+    // Policy-Based Deduplication: if multiple hits resolve to the same policy_source_id, keep only the highest-scored one
+    // When policy expansion is disabled, skip — all chunks are already treated as micro_chunk
+    const policyDeduplicatedHits = usePolicyExpansion
+      ? (() => {
+        const result = [];
+        const seenPolicySources = new Set();
+        for (const hit of parentDeduplicatedHits) {
+          if (hit.policy_source_id && (hit.retrieval_policy === "table_summary" || hit.retrieval_policy === "code_signature")) {
+            if (!seenPolicySources.has(hit.policy_source_id)) {
+              seenPolicySources.add(hit.policy_source_id);
+              result.push(hit);
+            }
+          } else {
+            result.push(hit);
+          }
+        }
+        return result;
+      })()
+      : parentDeduplicatedHits;
 
-  if (topHits.length > 0) {
-    const topIds = topHits.map((h) => h.id);
-    const placeholders = topIds.map(() => "?").join(",");
-    const details = await db.prepare(`
-      SELECT m.id as micro_id, m.doc_id as doc_id, m.retrieval_policy, m.policy_source_id,
-             s.id as section_id, s.heading, s.breadcrumbs, s.content as section_content,
-             med.content as medium_content,
-             d.title as doc_title, d.path as doc_path, d.metadata_json,
-             d.created_at as doc_created_at, d.updated_at as doc_updated_at
-      FROM micro_chunks m
-      JOIN sections s ON m.section_id = s.id AND s.doc_id = m.doc_id
-      JOIN documents d ON m.doc_id = d.id
-      LEFT JOIN medium_chunks med ON m.medium_id = med.id AND med.doc_id = m.doc_id AND med.section_id = m.section_id
-      WHERE m.id IN (${placeholders});
-    `).all(...topIds);
+    const topHits = policyDeduplicatedHits.slice(0, limit);
+    const results = [];
 
-    const detailMap = new Map(details.map((d) => [d.micro_id, d]));
+    if (topHits.length > 0) {
+      const topIds = topHits.map((h) => h.id);
+      const hasScopeFilter = Array.isArray(scopeKeys) && scopeKeys.length > 0;
+      const detailParams = hasScopeFilter ? [topIds, scopeKeys] : [topIds];
+      const detailScopeClause = hasScopeFilter
+        ? `AND EXISTS (
+            SELECT 1 FROM document_scopes scoped_ds
+            WHERE scoped_ds.doc_id = m.doc_id
+              AND scoped_ds.scope_key = ANY($2::text[])
+          )`
+        : "";
+      const details = await exec.all(
+        `SELECT m.id AS micro_id, m.doc_id AS doc_id, m.retrieval_policy, m.policy_source_id,
+                s.id AS section_id, s.heading, s.breadcrumbs, s.content AS section_content,
+                med.content AS medium_content,
+                d.title AS doc_title, d.path AS doc_path, d.metadata_json,
+                d.created_at AS doc_created_at, d.updated_at AS doc_updated_at
+         FROM micro_chunks m
+         JOIN sections s ON m.section_id = s.id AND s.doc_id = m.doc_id
+         JOIN documents d ON m.doc_id = d.id
+         LEFT JOIN medium_chunks med ON m.medium_id = med.id AND med.doc_id = m.doc_id AND med.section_id = m.section_id
+         WHERE m.id = ANY($1::text[])
+         ${detailScopeClause}`,
+        detailParams
+      );
 
-    let symbolsBySection = new Map();
-    if (includeGraphContext) {
-      const sectionIds = [...new Set(details.map((d) => d.section_id).filter(Boolean))];
-      if (sectionIds.length > 0) {
-        const { getRelatedSymbolsBatch } = await import("../graph/graph_extractor.js");
-        symbolsBySection = await getRelatedSymbolsBatch(db, sectionIds);
+      const detailMap = new Map(details.map((d) => [d.micro_id, d]));
+
+      let symbolsBySection = new Map();
+      if (includeGraphContext) {
+        const sectionIds = [...new Set(details.map((d) => d.section_id).filter(Boolean))];
+        if (sectionIds.length > 0) {
+          const { getRelatedSymbolsBatch } = await import("../graph/graph_extractor.js");
+          symbolsBySection = await getRelatedSymbolsBatch(exec, sectionIds);
+        }
+      }
+
+      // Fetch full content for policy-based expansion (table_summary -> full table, code_signature -> full code)
+      // When policy expansion is disabled, skip — snippets stay as micro_chunk content
+      const policySourceIds = usePolicyExpansion
+        ? details
+          .filter((d) => d.policy_source_id && (d.retrieval_policy === "table_summary" || d.retrieval_policy === "code_signature"))
+          .map((d) => d.policy_source_id)
+        : [];
+      const uniquePolicySourceIds = [...new Set(policySourceIds)];
+
+      let expandedContentMap = new Map();
+      if (uniquePolicySourceIds.length > 0) {
+        const expandedRows = await exec.all(
+          `SELECT id, doc_id, section_id, content, block_type
+           FROM medium_chunks
+           WHERE id = ANY($1::text[])`,
+          [uniquePolicySourceIds]
+        );
+        expandedContentMap = new Map(expandedRows.map((r) => [r.id, r]));
+      }
+
+      for (const hit of topHits) {
+        const detail = detailMap.get(hit.id);
+        if (!detail) continue;
+
+        const symbols = symbolsBySection.get(detail.section_id) || [];
+        const metadata = parseDocumentMetadata(detail.metadata_json);
+        const sourceType = metadata.source_type || (String(detail.doc_path || "").startsWith("memory://note/") ? "note" : null);
+        const noteKind = sourceType === "note" ? (metadata.note_kind || "note") : null;
+        const tags = normalizeRetrievedTags(metadata.tags);
+
+        let snippet = hit.content;
+        let paragraphContext = detail.medium_content || hit.content;
+
+        const expanded = expandedContentMap.get(detail.policy_source_id);
+        const expansionApplied = usePolicyExpansion &&
+          ["table_summary", "code_signature"].includes(detail.retrieval_policy) &&
+          expanded?.doc_id === detail.doc_id && expanded.section_id === detail.section_id;
+        if (expansionApplied) {
+          snippet = expanded.content;
+          paragraphContext = expanded.content;
+        }
+
+        results.push({
+          chunk_id: hit.id,
+          doc_id: detail.doc_id,
+          doc_title: detail.doc_title,
+          doc_path: detail.doc_path,
+          source_type: sourceType,
+          note_kind: noteKind,
+          tags,
+          metadata,
+          doc_created_at: normalizeBigIntForJson(detail.doc_created_at ?? null),
+          doc_updated_at: normalizeBigIntForJson(detail.doc_updated_at ?? null),
+          heading: detail.heading,
+          breadcrumbs: detail.breadcrumbs,
+          snippet,
+          paragraph_context: paragraphContext,
+          full_section_content: detail.section_content,
+          bm25_rank: hit.bm25_rank ?? null, fts_rank: hit.fts_rank ?? null,
+          policy_source_id: detail.policy_source_id ?? null, stored_retrieval_policy: detail.retrieval_policy ?? "UNKNOWN",
+          fragment: {level:expansionApplied ? "medium" : "micro", chunkId:expansionApplied ? detail.policy_source_id : hit.id},
+          score: parseFloat((hit.score || 0).toFixed(4)),
+          rsf_score: hit.rsf_score ? parseFloat(hit.rsf_score.toFixed(4)) : null,
+          rrf_score: hit.rrf_score ? parseFloat(hit.rrf_score.toFixed(4)) : null,
+          cosine_sim: hit.cosine_sim != null ? parseFloat(hit.cosine_sim.toFixed(4)) : null,
+          rerank_score: hit.rerank_score !== undefined && hit.rerank_score !== null
+            ? parseFloat(Number(hit.rerank_score).toFixed(4))
+            : null,
+          defined_symbols: symbols,
+          retrieval_policy: (usePolicyExpansion ? (detail.retrieval_policy || "micro_chunk") : "micro_chunk"),
+        });
       }
     }
 
-    // Fetch full content for policy-based expansion (table_summary → full table, code_signature → full code)
-    // When policy expansion is disabled, skip — snippets stay as micro_chunk content
-    const policySourceIds = usePolicyExpansion
-      ? details
-        .filter((d) => d.policy_source_id && (d.retrieval_policy === "table_summary" || d.retrieval_policy === "code_signature"))
-        .map((d) => d.policy_source_id)
-      : [];
-    const uniquePolicySourceIds = [...new Set(policySourceIds)];
+    return results;
+  };
 
-    let expandedContentMap = new Map();
-    if (uniquePolicySourceIds.length > 0) {
-      const policyPlaceholders = uniquePolicySourceIds.map(() => "?").join(",");
-      const expandedRows = await db.prepare(`
-        SELECT id, doc_id, section_id, content, block_type FROM medium_chunks WHERE id IN (${policyPlaceholders});
-      `).all(...uniquePolicySourceIds);
-      expandedContentMap = new Map(expandedRows.map((r) => [r.id, r]));
-    }
-
-    for (const hit of topHits) {
-      const detail = detailMap.get(hit.id);
-      if (!detail) continue;
-
-      const symbols = symbolsBySection.get(detail.section_id) || [];
-      const metadata = parseDocumentMetadata(detail.metadata_json);
-      const sourceType = metadata.source_type || (String(detail.doc_path || "").startsWith("memory://note/") ? "note" : null);
-      const noteKind = sourceType === "note" ? (metadata.note_kind || "note") : null;
-      const tags = normalizeRetrievedTags(metadata.tags);
-
-      let snippet = hit.content;
-      let paragraphContext = detail.medium_content || hit.content;
-
-      const expanded = expandedContentMap.get(detail.policy_source_id);
-      const expansionApplied = usePolicyExpansion &&
-        ["table_summary", "code_signature"].includes(detail.retrieval_policy) &&
-        expanded?.doc_id === detail.doc_id && expanded.section_id === detail.section_id;
-      if (expansionApplied) {
-        snippet = expanded.content;
-        paragraphContext = expanded.content;
-      }
-
-      results.push({
-        chunk_id: hit.id,
-        doc_id: detail.doc_id,
-        doc_title: detail.doc_title,
-        doc_path: detail.doc_path,
-        source_type: sourceType,
-        note_kind: noteKind,
-        tags,
-        metadata,
-        doc_created_at: detail.doc_created_at ?? null,
-        doc_updated_at: detail.doc_updated_at ?? null,
-        heading: detail.heading,
-        breadcrumbs: detail.breadcrumbs,
-        snippet,
-        paragraph_context: paragraphContext,
-        full_section_content: detail.section_content,
-        bm25_rank: hit.bm25_rank ?? null, fts_rank: hit.fts_rank ?? null,
-        policy_source_id: detail.policy_source_id ?? null, stored_retrieval_policy: detail.retrieval_policy ?? "UNKNOWN",
-        fragment: {level:expansionApplied ? "medium" : "micro", chunkId:expansionApplied ? detail.policy_source_id : hit.id},
-        score: parseFloat((hit.score || 0).toFixed(4)),
-        rsf_score: hit.rsf_score ? parseFloat(hit.rsf_score.toFixed(4)) : null,
-        rrf_score: hit.rrf_score ? parseFloat(hit.rrf_score.toFixed(4)) : null,
-        cosine_sim: hit.cosine_sim != null ? parseFloat(hit.cosine_sim.toFixed(4)) : null,
-        rerank_score: hit.rerank_score !== undefined && hit.rerank_score !== null
-          ? parseFloat(Number(hit.rerank_score).toFixed(4))
-          : null,
-        defined_symbols: symbols,
-        retrieval_policy: (usePolicyExpansion ? (detail.retrieval_policy || "micro_chunk") : "micro_chunk"),
-      });
-    }
-  }
-
-  return results;
+  if (db._client) return runSearch(db);
+  return runBoundedRead(db, runSearch, { isolation: "REPEATABLE READ" });
 }

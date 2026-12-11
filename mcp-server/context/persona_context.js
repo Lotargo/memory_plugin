@@ -1,9 +1,9 @@
 // One derived personality field. Notebook entries remain the only source of truth.
-import { factMeta, factText, isDirectiveFact, isExpiredLine, isDisabledFact, isSuperseded } from '../fact_format.js';
+import { factMeta, factText, isDirectiveFact, isExpiredLine, isDisabledFact, isSuperseded, isRetractedFact } from '../fact_format.js';
 
 export function personaExclusionReasons(entry, now = Date.now()) {
   return [!isDirectiveFact(entry) && 'fact', isSuperseded(entry) && 'superseded',
-    isDisabledFact(entry) && 'disabled', isExpiredLine(entry, now) && 'expired'].filter(Boolean);
+    isRetractedFact(entry) && 'retracted', isDisabledFact(entry) && 'disabled', isExpiredLine(entry, now) && 'expired'].filter(Boolean);
 }
 
 export function compilePersona(entries = [], now = Date.now()) {

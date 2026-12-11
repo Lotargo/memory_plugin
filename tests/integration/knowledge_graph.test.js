@@ -13,17 +13,17 @@ const {ingestDocument}=await import('../../mcp-server/ingest/pipeline.js');
 const {factNode}=await import('../../mcp-server/storage/knowledge_schema.js');
 const nativeFetch=globalThis.fetch;let calls=0;globalThis.fetch=async()=>{calls++;throw new Error('Offline graph');};
 try {
-  const f=await createKnowledgeFixture(),sql=f.db.localDb;await migrateKnowledge();
+  const f=await createKnowledgeFixture(),sql=f.db;await migrateKnowledge();
   const graph=input=>inspectKnowledge({action:'graph',scopeKey:f.a,...input});
   const initial=await graph({docId:f.shared});assert.ok(initial.edges.length);assert.equal(initial.complete,true);
   assert.ok(!JSON.stringify(initial).includes('link-b'));assert.ok(!JSON.stringify(initial).includes(f.b));
   assert.ok(initial.nodes.some(node=>node.type==='fact'&&node.target.scopeKey===f.a));
   const structural=initial.edges.find(edge=>edge.relationType==='CONTAINS');assert.equal(structural.editable,false);assert.equal(structural.provenance,'structure-origin-unrecorded');
   const manual=initial.edges.find(edge=>edge.links.some(link=>link.linkId==='link-a'));assert.equal(manual.provenance,'manual-link');assert.equal(manual.editable,true);
-  const foreignMicro=sql.prepare('SELECT id FROM micro_chunks WHERE doc_id=?').get(f.privateB).id;
-  sql.prepare('INSERT INTO graph_edges(source_id,target_id,relation_type) VALUES(?,?,?)').run(f.shared,foreignMicro,'SPOOF');
-  sql.prepare('INSERT INTO graph_edges(source_id,target_id,relation_type,metadata_json) VALUES(?,?,?,?)').run(f.shared,'symbol:SafeName','SPOOF',JSON.stringify({knowledgeProjection:true,linkIds:['link-b']}));
-  sql.prepare('INSERT INTO graph_edges(source_id,target_id,relation_type) VALUES(?,?,?)').run(f.shared,factNode(f.b,'same'),'SPOOF');
+  const foreignMicro=(await sql.get('SELECT id FROM micro_chunks WHERE doc_id = $1', [f.privateB])).id;
+  await sql.run('INSERT INTO graph_edges(source_id,target_id,relation_type) VALUES($1,$2,$3)', [f.shared,foreignMicro,'SPOOF']);
+  await sql.run('INSERT INTO graph_edges(source_id,target_id,relation_type,metadata_json) VALUES($1,$2,$3,$4)', [f.shared,'symbol:SafeName','SPOOF',JSON.stringify({knowledgeProjection:true,linkIds:['link-b']})]);
+  await sql.run('INSERT INTO graph_edges(source_id,target_id,relation_type) VALUES($1,$2,$3)', [f.shared,factNode(f.b,'same'),'SPOOF']);
   const scoped=await graph({docId:f.shared});assert.ok(!JSON.stringify(scoped).includes(foreignMicro));assert.ok(!JSON.stringify(scoped).includes('link-b'));assert.ok(!JSON.stringify(scoped).includes(f.b));
   assert.equal(scoped.edges.find(edge=>edge.targetId==='symbol:SafeName').editable,false);
   await assert.rejects(graph({docId:f.privateB}),e=>e.code==='NOT_FOUND');
@@ -45,4 +45,4 @@ try {
   const cli=JSON.parse(execFileSync(process.execPath,['mcp-server/cli_boot.js','knowledge','graph','--scope-key',f.a,'--doc-id',f.shared,'--node-type','document'],{env:process.env,encoding:'utf8'}));assert.equal(cli.docId,f.shared);
   const {inspectKnowledgeTool}=await import('../../mcp-server/tools/core/knowledge_inspect_core.js');assert.equal(JSON.parse((await inspectKnowledgeTool({action:'graph',scopeKey:f.a})).content[0].text).scopeKey,f.a);
   assert.equal(calls,0);console.log('K5 PASS: saved bounded graph, both-endpoint isolation/spoof checks, filters/pagination/global/offline scope, nonunique symbols, manual link update/delete preserving structure, CLI/MCP shared contract and zero network.');
-}finally{globalThis.fetch=nativeFetch;closeDatabase();fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}
+}finally{globalThis.fetch=nativeFetch;await closeDatabase();if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}

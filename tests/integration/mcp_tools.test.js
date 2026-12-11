@@ -197,7 +197,7 @@ export async function runMcpToolsTests() {
     const mi = toolResult(await request("tools/call", { name: "memory_info", arguments: {} }));
     assert.ok(mi.includes("Version:"), mi);
     assert.ok(mi.includes("MEMORY_DIR: " + MEMORY_DIR), mi);
-    assert.ok(mi.includes("SQLite DB:"), mi);
+    assert.ok(mi.includes("PostgreSQL:"), mi);
     assert.ok(mi.includes("Registry:"), mi);
     assert.ok(mi.includes("RAG:"), mi);
     ok("memory_info: version, paths, RAG stats");

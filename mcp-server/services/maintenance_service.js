@@ -76,7 +76,7 @@ async function prepare(input) {
   const notebook = await readNotebook({ key: input.key });
   if (notebook.readOnly || notebook.target.notebookAvailable === false) fail('UNSUPPORTED', 'Choose a writable Notebook store.');
   const db = await getDatabase();
-  if (!hasKnowledgeSchema(db)) fail('MIGRATION_REQUIRED', 'Prepare knowledge links before Notebook maintenance.');
+  if (!(await hasKnowledgeSchema(db))) fail('MIGRATION_REQUIRED', 'Prepare knowledge links before Notebook maintenance.');
   const content = fs.existsSync(storeFilePath(input.key)) ? fs.readFileSync(storeFilePath(input.key), 'utf8') : '';
   const entries = await readMemory(input.key);
   if (entries.some(line => !parseFactEntry(line))) fail('UNSUPPORTED', 'Repair malformed Notebook records before migration.');
@@ -120,7 +120,7 @@ export async function maintenanceRequest(input, { afterBackup, afterCommit } = {
     if (!view.changed) return { status: 'unchanged', changed: 0, operation: input.operation };
     let backup, backupId;
     if (input.operation.startsWith('migrate-')) {
-      const payload = captureLocal(prepared.db, MEMORY_DIR, BLOBS_DIR, getConfig());
+      const payload = await captureLocal(prepared.db, MEMORY_DIR, BLOBS_DIR, getConfig());
       const record = await checkpoints.store(payload, checkpoints.state(), { force: true, pinned: true, source: 'maintenance-before-migration' });
       await checkpoints.load(record.id, 'local'); backupId = record.id; backup = checkpoints.archivePath(record.id);
     } else {

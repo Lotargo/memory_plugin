@@ -120,9 +120,12 @@ try {
     const entry = join(output, client, 'plugins', 'memory', 'scripts', 'entry.cjs');
     const hook = spawnSync(process.execPath, [entry, 'hook'], { cwd: workspace, env: process.env, input: JSON.stringify({ cwd: workspace }), encoding: 'utf8', timeout: 15000 });
     assert.equal(hook.status, 0, hook.stderr);
-    const context = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
+    const hookOutput = JSON.parse(hook.stdout).hookSpecificOutput;
+    assert.equal(hookOutput.hookEventName, 'SessionStart');
+    const context = hookOutput.additionalContext;
     assert.ok(context.includes(JSON.stringify(workspace)));
-    assert.ok(context.includes('MCP server supplied by the memory plugin'));
+    assert.match(context, /<MEMORY>[\s\S]*marketplace_retention_fixture[\s\S]*<\/MEMORY>/);
+    assert.ok(context.includes('Use the memory plugin MCP tools'));
     const smoke = await runDirectMcpSmoke({ command: process.execPath, args: [entry, 'mcp'], cwd: workspace, env: process.env });
     assert.ok(smoke.recall.includes('marketplace_retention_fixture'), smoke.recall);
     assert.ok(smoke.memoryInfo.includes(store));

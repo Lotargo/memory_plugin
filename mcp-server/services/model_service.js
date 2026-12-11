@@ -78,7 +78,7 @@ export async function modelPreview(operation, model) {
     const config=modelConfig();
     if(getModelStorageInfo(config.embeddingModel).status!=='downloaded')fail('UNSUPPORTED','Сначала скачайте выбранную embedding-модель.');
     const db=await getDatabase();
-    const rows=await db.prepare('SELECT id,doc_id,content FROM micro_chunks ORDER BY id').all();
+    const rows=await db.all('SELECT id,doc_id,content FROM micro_chunks ORDER BY id');
     return {operation,model:config.embeddingModel,dimension:config.vectorDimension,chunks:rows.length,documents:new Set(rows.map(row=>row.doc_id)).size,
       previewToken:hash({operation,version:modelVersion(),rows}),scope:'all-local-knowledge'};
   }

@@ -20,7 +20,7 @@ let app;
 try {
   const fixture=await createKnowledgeFixture();app=await startDashboard();console.log(JSON.stringify({url:app.url,root}));
   if(process.argv.includes('--serve'))await new Promise(done=>{
-    process.stdin.resume();process.stdin.on('data',bytes=>{
+    process.stdin.resume();process.stdin.on('data',async bytes=>{
       const command=bytes.toString().trim();
       if(command==='conflict'){fs.appendFileSync(paths.codexConfigPath,'\n# fixture update');console.log('Fixture configuration changed');}
       if(command==='timeout'){
@@ -28,12 +28,13 @@ try {
         write(cli,process.platform==='win32'?`@echo off\r\n"${process.execPath}" "${sleeper}"\r\n`:`#!/bin/sh\n"${process.execPath}" "${sleeper}"\n`);
         console.log('Fixture CLI will time out');
       }
-      if(command==='readback')console.log(JSON.stringify({documents:fixture.db.localDb.prepare('SELECT count(*) n FROM documents').get().n,codexDirect:fs.readFileSync(paths.codexConfigPath,'utf8').includes('[mcp_servers.memory-agent]')}));
+      if(command==='readback')console.log(JSON.stringify({documents:(await fixture.db.get('SELECT count(*) n FROM documents')).n,codexDirect:fs.readFileSync(paths.codexConfigPath,'utf8').includes('[mcp_servers.memory-agent]')}));
       if(command==='stop'){process.stdin.pause();done();}
     });process.once('SIGINT',done);process.once('SIGTERM',done);
   });else console.log('PASS isolated clients browser fixture');
 }finally{
-  if(app)await app.close();closeDatabase();
+  if(app)await app.close();await closeDatabase();
+  if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}
   if(dirname(resolve(root))!==resolve(tmpdir())||!root.startsWith(join(tmpdir(),'memory-clients-ui-')))throw new Error('Unsafe fixture cleanup');
   fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
 }

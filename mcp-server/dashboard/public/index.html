@@ -86,7 +86,7 @@
               <div id="recordStatuses" class="record-statuses"></div><h2 id="recordTitle" tabindex="-1"></h2><button id="recordTextToggle" type="button" class="button ghost content-toggle" aria-pressed="false" aria-controls="recordBody recordRaw" data-i18n="m191">Show source text</button><div id="recordBody" class="record-body"></div><pre id="recordRaw" class="knowledge-text" hidden></pre><div id="recordTags" class="record-tags"></div>
               <section class="properties"><h3 data-i18n="m805">Record properties</h3><dl id="recordProperties"></dl></section>
               <section id="sourcesSection" class="sources" hidden><h3 data-i18n="m806">Linked sources</h3><ul id="recordSources" role="list"></ul><p class="caption" data-i18n="m807">Legacy links need freshness review after a source update.</p></section>
-              <div class="record-bottom"><button type="button" id="openRecordStore" class="button secondary" hidden data-i18n="m808">Open record store</button><button type="button" id="transferDirective" class="button secondary" hidden data-i18n="m809">Move instruction</button><button type="button" id="supersede" class="button secondary" data-i18n="m810">Supersede with new record</button><button type="button" id="recordAddLink" class="button secondary" data-i18n="m811">Add source link</button><button type="button" id="delete" class="button ghost danger" data-i18n="m104">Delete record</button></div>
+              <div class="record-bottom"><button type="button" id="openRecordStore" class="button secondary" hidden data-i18n="m808">Open record store</button><button type="button" id="reviewKnowledge" class="button secondary" hidden data-i18n="reviewHeading">Review knowledge</button><button type="button" id="transferDirective" class="button secondary" hidden data-i18n="m809">Move instruction</button><button type="button" id="supersede" class="button secondary" data-i18n="m810">Supersede with new record</button><button type="button" id="recordAddLink" class="button secondary" data-i18n="m811">Add source link</button><button type="button" id="delete" class="button ghost danger" data-i18n="m104">Delete record</button></div>
             </article>
           </div>
           <form id="editForm" class="record-editor" hidden>
@@ -123,6 +123,51 @@
     </main>
   </div>
   <dialog id="reviewDialog" class="dialog review-dialog" aria-labelledby="reviewHeading"><div class="dialog-heading"><div><p class="caption" id="reviewScope"></p><h2 id="reviewHeading" data-i18n="m99">Review changes</h2></div><button type="button" data-close="reviewDialog" class="button ghost" data-i18n="m852">Close</button></div><div id="changeList" class="change-list"></div><p id="reviewError" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button type="button" data-close="reviewDialog" class="button secondary" data-i18n="m853">Return to editing</button><button type="button" id="refreshConflict" class="button secondary" hidden data-i18n="m854">Refresh and compare</button><button type="button" id="confirmSave" class="button primary" data-i18n="m102">Save record</button></div></dialog>
+  <dialog id="knowledgeReviewDialog" class="dialog review-dialog" aria-labelledby="knowledgeReviewHeading">
+    <div class="dialog-heading">
+      <div><h2 id="knowledgeReviewHeading" data-i18n="reviewHeading">Review knowledge</h2><p id="knowledgeReviewScope" class="caption identifier"></p></div>
+      <button id="knowledgeReviewClose" type="button" class="button ghost" data-close="knowledgeReviewDialog" data-i18n="m852">Close</button>
+    </div>
+    <p id="knowledgeReviewStatus" class="caption" role="status"></p>
+    <p id="knowledgeReviewError" class="inline-error" role="alert" hidden></p>
+    <button id="knowledgeReviewReload" type="button" class="button secondary" hidden data-i18n="m854">Refresh and compare</button>
+    <form id="knowledgeReviewForm" class="change-list" hidden>
+      <div class="field"><label for="knowledgeReviewOperation" data-i18n="reviewDecision">Decision</label><select id="knowledgeReviewOperation"></select></div>
+      <div class="field"><label for="knowledgeReviewReason" data-i18n="reviewReason">Reason and observations</label><textarea id="knowledgeReviewReason" required maxlength="4000" rows="3"></textarea></div>
+      <fieldset id="knowledgeReviewApplicability" class="change-list review-fields" hidden>
+        <legend data-i18n="reviewApplicability">Applicability</legend>
+        <div class="change-values">
+          <div class="field"><label for="knowledgeReviewEnvironment" data-i18n="reviewEnvironment">Environment</label><input id="knowledgeReviewEnvironment" maxlength="160"></div>
+          <div class="field"><label for="knowledgeReviewVersion" data-i18n="reviewVersion">Version or range</label><input id="knowledgeReviewVersion" maxlength="160"></div>
+          <div class="field"><label for="knowledgeReviewFrom" data-i18n="reviewFrom">Valid from (ISO date or UTC)</label><input id="knowledgeReviewFrom" maxlength="32"></div>
+          <div class="field"><label for="knowledgeReviewTo" data-i18n="reviewTo">Valid to (ISO date or UTC)</label><input id="knowledgeReviewTo" maxlength="32"></div>
+        </div>
+        <div class="field"><label for="knowledgeReviewConditions" data-i18n="reviewConditions">Other conditions</label><textarea id="knowledgeReviewConditions" maxlength="1200" rows="2"></textarea></div>
+      </fieldset>
+      <fieldset id="knowledgeReviewReplacement" class="change-list review-fields" hidden>
+        <legend data-i18n="reviewReplacement">Replacement record</legend>
+        <div class="field"><label for="knowledgeReviewTitle" data-i18n="m9">Title</label><input id="knowledgeReviewTitle" maxlength="500"></div>
+        <div class="field"><label for="knowledgeReviewBody" data-i18n="m10">Body</label><textarea id="knowledgeReviewBody" maxlength="50000" rows="4"></textarea></div>
+      </fieldset>
+      <fieldset id="knowledgeReviewEvidence" class="review-fields">
+        <legend data-i18n="reviewEvidence">Saved evidence</legend><div id="knowledgeReviewSources" class="review-evidence-list"></div>
+      </fieldset>
+      <div class="dialog-actions"><button id="knowledgeReviewPreview" type="submit" class="button primary" data-i18n="m776">Preview</button></div>
+    </form>
+    <section id="knowledgeReviewCompare" class="change-list" hidden>
+      <h3 id="knowledgeReviewCompareTitle" tabindex="-1" data-i18n="m99">Review changes</h3>
+      <div id="knowledgeReviewChanges" class="change-list"></div>
+      <div class="dialog-actions">
+        <button id="knowledgeReviewBack" type="button" class="button secondary" data-i18n="m853">Return to editing</button>
+        <button id="knowledgeReviewApply" type="button" class="button primary" data-i18n="reviewApply">Apply decision</button>
+      </div>
+    </section>
+    <details id="knowledgeReviewHistory" hidden>
+      <summary data-i18n="reviewHistory">Past decisions</summary>
+      <ol id="knowledgeReviewDecisions" class="knowledge-items"></ol>
+      <button id="knowledgeReviewOlder" type="button" class="button secondary" hidden data-i18n="reviewOlder">Earlier decisions</button>
+    </details>
+  </dialog>
   <dialog id="deleteDialog" class="dialog compact-dialog" aria-labelledby="deleteHeading"><p class="dialog-kicker" data-i18n="m855">Delete from memory</p><h2 id="deleteHeading" data-i18n="m856">Delete this record?</h2><p id="deleteSummary"></p><p class="caption" data-i18n="m857">Record will be deleted from the selected scope. This cannot be undone.</p><label id="protectedLabel" class="check-option" for="protectedConfirm"><input id="protectedConfirm" name="protectedConfirm" type="checkbox"><span data-i18n="m858">I confirm deletion of the protected record</span></label><p id="deleteError" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button type="button" data-close="deleteDialog" class="button secondary" data-i18n="m819">Cancel</button><button type="button" id="confirmDelete" class="button primary destructive" data-i18n="m104">Delete record</button></div></dialog>
   <dialog id="discardDialog" class="dialog compact-dialog" aria-labelledby="discardHeading"><h2 id="discardHeading" data-i18n="m859">Unsaved changes</h2><p data-i18n="m860">The editor has unsaved text. Continuing will lose these changes.</p><div class="dialog-actions"><button type="button" id="discardChanges" class="button secondary" data-i18n="m861">Discard changes</button><button type="button" id="keepEditing" class="button primary" data-i18n="m862">Keep editing</button></div></dialog>
   <dialog id="projectDialog" class="dialog project-dialog" aria-labelledby="projectHeading">

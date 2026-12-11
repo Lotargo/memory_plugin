@@ -24,7 +24,9 @@ async function configureJsonMcpClient({ label, cliName, cliArgs, configPath, ent
   const native = runClientCli(cliName, cliArgs);
   if (native.ok) {
     config = await readJsonConfig(configPath);
-    if (isMemoryMcpServerEntry(config.mcpServers?.["memory-agent"])) {
+    const installed = config.mcpServers?.["memory-agent"];
+    if (isMemoryMcpServerEntry(installed) &&
+      (entry === MEMORY_MCP_ENTRY || (installed.command === entry.command && JSON.stringify(installed.args) === JSON.stringify(entry.args)))) {
       return { method: "native", configPath };
     }
   }
@@ -60,6 +62,12 @@ export async function runSetup(args = process.argv.slice(2)) {
   const doAntigravity = !hasSpecificFlag || lowerArgs.includes("--antigravity");
   const doGemini = !hasSpecificFlag || lowerArgs.includes("--gemini");
   const doCodex = !hasSpecificFlag || lowerArgs.includes("--codex");
+
+  // npm defaults to latest even when setup itself was launched from a beta.
+  const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const packageName = MEMORY_MCP_ENTRY.args[1];
+  const packageSpec = version.includes("-") ? `${packageName}@${version}` : packageName;
+  const npxEntry = packageSpec === packageName ? MEMORY_MCP_ENTRY : { command: "npx", args: ["-y", packageSpec] };
 
   const { assertDirectSetupAllowed } = await import('./plugin_integration.js');
   await assertDirectSetupAllowed([...(doCodex ? ['codex'] : []), ...(doClaude ? ['claude'] : [])]);
@@ -128,19 +136,20 @@ export async function runSetup(args = process.argv.slice(2)) {
       if (!Array.isArray(config.plugin)) config.plugin = [];
       // Clean up legacy / obsolete / duplicate entries of OUR plugin only
       config.plugin = config.plugin.filter((entry) => !isMemoryPluginEntry(entry));
-      config.plugin.push("@lotargo/memory_plugin");
+      config.plugin.push(packageSpec);
       // Clean up legacy mcp-helper.js standalone file plugin if present
       const legacyPluginFile = join(opencodeDir, "plugins", "mcp-helper.js");
       if (existsSync(legacyPluginFile)) {
         try { const { unlink } = await import("fs/promises"); await unlink(legacyPluginFile); } catch (e) {}
       }
 
-      // Purge stale OpenCode package cache for memory plugin so OpenCode downloads latest version
+      // Purge stale OpenCode cache entries for this plugin before the next launch.
       const opencodeCachePackages = clientPaths.opencodeCachePackages;
       if (existsSync(opencodeCachePackages)) {
         try {
           const { rm } = await import("fs/promises");
           const targets = [
+            packageSpec,
             join("@lotargo", "memory_plugin"),
             join("@lotargo", "memory_plugin@latest"),
             "memory_plugin",
@@ -197,7 +206,7 @@ export async function runSetup(args = process.argv.slice(2)) {
       if (existingGlobal && !isMemoryMcpServerEntry(existingGlobal)) {
         throw new Error(`Existing Antigravity mcpServers.memory-agent in ${geminiConfigFile} is not owned by this plugin`);
       }
-      config.mcpServers["memory-agent"] = MEMORY_MCP_ENTRY;
+      config.mcpServers["memory-agent"] = npxEntry;
       await writeFile(geminiConfigFile, JSON.stringify(config, null, 2) + "\n", "utf-8");
 
       // Local workspace config (.agents/mcp_config.json) only if .agents exists or --local flag is set
@@ -215,7 +224,7 @@ export async function runSetup(args = process.argv.slice(2)) {
         if (existingLocal && !isMemoryMcpServerEntry(existingLocal)) {
           throw new Error(`Existing Antigravity mcpServers.memory-agent in ${localMcpFile} is not owned by this plugin`);
         }
-        localConfig.mcpServers["memory-agent"] = MEMORY_MCP_ENTRY;
+        localConfig.mcpServers["memory-agent"] = npxEntry;
         await writeFile(localMcpFile, JSON.stringify(localConfig, null, 2) + "\n", "utf-8");
         console.log("  [OK] Antigravity: configured MCP server in ~/.gemini/config/mcp_config.json and .agents/mcp_config.json");
       } else {
@@ -233,7 +242,8 @@ export async function runSetup(args = process.argv.slice(2)) {
       const result = await configureJsonMcpClient({
         label: "Gemini CLI",
         cliName: "gemini",
-        cliArgs: ["mcp", "add", "--scope", "user", "memory-agent", "npx", "--", "-y", "@lotargo/memory_plugin"],
+        cliArgs: ["mcp", "add", "--scope", "user", "memory-agent", "npx", "--", ...npxEntry.args],
+        entry: npxEntry,
         configPath: clientPaths.geminiSettingsPath,
       });
       console.log(`  [OK] Gemini CLI: configured MCP server via ${result.method === "native" ? "gemini mcp add" : result.method === "existing" ? "existing owned registration" : "ownership-checked settings.json fallback"}`);
@@ -360,6 +370,38 @@ export async function runSetup(args = process.argv.slice(2)) {
     }
   } catch (err) {
     console.log("  [SKIP] Skill installation skipped:", err.message);
+  }
+
+  const initPgRequested = lowerArgs.includes("--init-pg");
+  try {
+    const { getPgRuntimeStatus, ensurePgRunning } = await import("./db/pg_runtime.js");
+    if (initPgRequested) {
+      const preStatus = await getPgRuntimeStatus();
+      if (!preStatus.externalConfigured && !preStatus.binariesReady) {
+        const { ensurePgBinaries } = await import("./db/pg_binary_manager.js");
+        await ensurePgBinaries();
+      }
+      const pg = await ensurePgRunning();
+      console.log(
+        pg.managed === false
+          ? `  [OK] PostgreSQL (${pg.source}): ${pg.database}`
+          : `  [OK] PostgreSQL runtime ready on ${pg.host}:${pg.port} (pid=${pg.pid})`
+      );
+    } else {
+      const status = await getPgRuntimeStatus();
+      console.log(
+        status.externalConfigured
+          ? `  [INFO] PostgreSQL: external (${status.externalSource})`
+          : `  [INFO] PostgreSQL: ${status.binariesReady ? "binaries ready" : "will provision on first use"}; cluster ${status.running ? `running on port ${status.port}` : status.initialized ? "initialized" : "uninitialized"}`
+      );
+    }
+  } catch (err) {
+    if (initPgRequested) {
+      console.error("  [FAIL] PostgreSQL initialization failed:", err.message);
+      process.exitCode = 1;
+      throw err;
+    }
+    console.log("  [SKIP] PostgreSQL runtime status check skipped:", err.message);
   }
 
   try {

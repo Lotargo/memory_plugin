@@ -4,12 +4,13 @@ import { optStr, defBool, defNum, optNum } from "./helpers.js";
 import { MEMORY_DIR } from "../memory.js";
 import { registerSnapshotDir } from "../admin/snapshot.js";
 import { ensureExportsDir } from "../ingest/exporter.js";
-import { resolveRagScopeKey, resolveManageRagScopeKeys, removeDocumentScopes } from "../rag_scope.js";
+import { resolveRagScopeKey } from "../rag_scope.js";
 import { runSingleRagQuery, runBatchRagQuery } from "./core/rag_query_core.js";
-import { readKnowledgeDocument, listKnowledgeDocuments } from "./core/knowledge_read_core.js";
+import { readKnowledgeDocument, listKnowledgeDocuments, getKnowledgeStats, deleteKnowledgeDocument } from "./core/knowledge_read_core.js";
 import { KNOWLEDGE_INSPECT_DESCRIPTION, KNOWLEDGE_INSPECT_FIELDS, inspectKnowledgeTool } from "./core/knowledge_inspect_core.js";
 import { KNOWLEDGE_LINKS_DESCRIPTION, KNOWLEDGE_LINKS_FIELDS, knowledgeLinksTool } from './core/knowledge_links_core.js';
 import { KNOWLEDGE_CONTENT_DESCRIPTION, KNOWLEDGE_CONTENT_FIELDS, knowledgeContentTool } from './core/knowledge_content_core.js';
+import { KNOWLEDGE_REVIEW_DESCRIPTION, KNOWLEDGE_REVIEW_FIELDS, knowledgeReviewTool } from './core/knowledge_review_core.js';
 import { RAG_MAINTENANCE_ACTIONS, executeRagMaintenanceTool } from './core/rag_maintenance_core.js';
 
 export function registerRagTools(server) {
@@ -22,6 +23,12 @@ export function registerRagTools(server) {
   const linksSchema = Object.fromEntries(Object.entries(KNOWLEDGE_LINKS_FIELDS).map(([key, field]) => [key,
     (field.enum ? z.enum(field.enum) : z.string()).optional().describe(field.description || key)]));
   server.registerTool('manage_knowledge_links', { description: KNOWLEDGE_LINKS_DESCRIPTION, inputSchema: linksSchema }, knowledgeLinksTool);
+  const reviewSchema = Object.fromEntries(Object.entries(KNOWLEDGE_REVIEW_FIELDS).map(([key, field]) => {
+    const schema = field.enum ? z.enum(field.enum) : field.type === 'boolean' ? z.boolean() : z.string();
+    return [key, (['action', 'scopeKey', 'factRef'].includes(key) ? schema : schema.optional()).describe(field.description || key)];
+  }));
+  server.registerTool('manage_knowledge_review', { description: KNOWLEDGE_REVIEW_DESCRIPTION, inputSchema: reviewSchema },
+    input => knowledgeReviewTool(input));
   const contentSchema = Object.fromEntries(Object.entries(KNOWLEDGE_CONTENT_FIELDS).map(([key, field]) => [key,
     (field.enum ? z.enum(field.enum) : field.type === 'boolean' ? z.boolean() : z.string()).optional().describe(field.description || key)]));
   server.registerTool('manage_knowledge_content', { description: KNOWLEDGE_CONTENT_DESCRIPTION, inputSchema: contentSchema }, knowledgeContentTool);
@@ -196,67 +203,16 @@ export function registerRagTools(server) {
         };
       }
 
-      const { getDatabase } = await import("../db/database.js");
-      const db = await getDatabase();
-      const scopeKeys = ["stats", "delete"].includes(action)
-        ? await resolveManageRagScopeKeys(action, scope, { directory, project })
-        : null;
-      const placeholders = scopeKeys ? scopeKeys.map(() => "?").join(",") : "";
-      const visibleDocWhere = scopeKeys
-        ? `EXISTS (SELECT 1 FROM document_scopes ds WHERE ds.doc_id = d.id AND ds.scope_key IN (${placeholders}))`
-        : "1=1";
-
       if (action === "stats") {
-        const docCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM documents d WHERE ${visibleDocWhere}`).get(...scopeKeys);
-        const docCount = docCountRow ? docCountRow.cnt : 0;
-        const secCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM sections s JOIN documents d ON d.id = s.doc_id WHERE ${visibleDocWhere}`).get(...scopeKeys);
-        const secCount = secCountRow ? secCountRow.cnt : 0;
-        const chunkCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM micro_chunks m JOIN documents d ON d.id = m.doc_id WHERE ${visibleDocWhere}`).get(...scopeKeys);
-        const chunkCount = chunkCountRow ? chunkCountRow.cnt : 0;
-        const visibleDocIds = await db.prepare(`SELECT d.id FROM documents d WHERE ${visibleDocWhere}`).all(...scopeKeys);
-        let edgeCount = 0;
-        if (visibleDocIds.length > 0) {
-          const docIds = visibleDocIds.map((row) => row.id);
-          const docPlaceholders = docIds.map(() => "?").join(",");
-          const ownedRows = await db.prepare(`
-            SELECT id FROM sections WHERE doc_id IN (${docPlaceholders})
-            UNION SELECT id FROM medium_chunks WHERE doc_id IN (${docPlaceholders})
-            UNION SELECT id FROM micro_chunks WHERE doc_id IN (${docPlaceholders})
-          `).all(...docIds, ...docIds, ...docIds);
-          const ownedIds = [...docIds, ...ownedRows.map((row) => row.id)];
-          const edgePlaceholders = ownedIds.map(() => "?").join(",");
-          const edgeCountRow = await db.prepare(`SELECT COUNT(*) as cnt FROM graph_edges WHERE source_id IN (${edgePlaceholders}) OR target_id IN (${edgePlaceholders})`).get(...ownedIds, ...ownedIds);
-          edgeCount = edgeCountRow ? edgeCountRow.cnt : 0;
-        }
         return {
-          content: [{ type: "text", text: JSON.stringify({ documents: docCount, sections: secCount, micro_chunks: chunkCount, graph_edges: edgeCount }, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify(await getKnowledgeStats({ scope, directory, project }), null, 2) }],
         };
       }
 
       if (action === "delete") {
-        if (!docId) throw new Error("docId parameter is required for delete action");
-        const visible = await db
-          .prepare(`SELECT d.id FROM documents d WHERE (d.id = ? OR d.path = ? OR d.title = ?) AND ${visibleDocWhere}`)
-          .get(docId, docId, docId, ...scopeKeys);
-        if (!visible) throw new Error(`Document not found in the selected RAG scope for docId: ${docId}`);
-        const scopeRemoval = await removeDocumentScopes(db, visible.id, scopeKeys);
-        if (scopeRemoval.remainingScopes > 0) {
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                deleted: false,
-                unlinked: true,
-                docId: visible.id,
-                removedScopes: scopeRemoval.removedScopes,
-                remainingScopes: scopeRemoval.remainingScopes,
-              }, null, 2),
-            }],
-          };
-        }
-        const { deleteDocument } = await import("../ingest/pipeline.js");
-        const result = scopeRemoval;
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+        return {
+          content: [{ type: "text", text: JSON.stringify(await deleteKnowledgeDocument({ docId, scope, directory, project }), null, 2) }],
+        };
       }
 
       throw new Error(`Unknown action: ${action}`);

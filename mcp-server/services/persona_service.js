@@ -1,6 +1,6 @@
 // Read-only preview. Builders are shared with the actual client adapters.
 import { readMemory, notebookVersion, MEMORY_DIR, GLOBAL_KEY } from '../memory.js';
-import { factMeta, factTitle, factBody, isDirectiveFact, isExpiredLine, isSuperseded, isDisabledFact } from '../fact_format.js';
+import { factMeta, factTitle, factBody, isDirectiveFact, isExpiredLine, isSuperseded, isDisabledFact, isRetractedFact } from '../fact_format.js';
 import { buildPersonaOverlayBlock, activePersonaDirectives } from '../prompt_manager.js';
 import { buildMemoryContext, buildOpenCodeV2MemoryContext, buildSystemMemoryOverlay, partitionMemoryEntries } from '../context/opencode_context.js';
 import { readNotebook, listNotebookTargets, serviceError } from './notebook_service.js';
@@ -39,7 +39,8 @@ export async function previewPersonaContext({ key, client = 'opencode' } = {}) {
           if (!isDirectiveFact(line)) continue;
           const meta = factMeta(line), included = inScope && clientScope && active.has(line);
           const reasons = [!inScope && 'other_scope', inScope && !clientScope && 'client_scope',
-            isExpiredLine(line, now) && 'expired', isSuperseded(line) && 'superseded', isDisabledFact(line) && 'disabled'].filter(Boolean);
+            isExpiredLine(line, now) && 'expired', isSuperseded(line) && 'superseded',
+            isRetractedFact(line) && 'retracted', isDisabledFact(line) && 'disabled'].filter(Boolean);
           directives.push({ key: target.key, scopeName: target.name, ref: meta.id ? `id:${meta.id}` : `legacy:${index}`,
             fingerprint: notebookVersion([line]),
             id: meta.id || null, title: factTitle(line), body: factBody(line), included, reasons,

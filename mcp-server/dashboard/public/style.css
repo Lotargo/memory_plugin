@@ -176,6 +176,12 @@ dt {color:var(--ink);font-weight:600} dd {margin:0;color:var(--secondary);overfl
 .knowledge-items {padding-left:20px;display:grid;gap:16px}
 .knowledge-items .button {overflow-wrap:anywhere;white-space:normal;text-align:left;max-width:100%}
 .knowledge-text {white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.7}
+.review-fields {min-inline-size:0;margin:0;padding:12px;border:1px solid var(--line);border-radius:var(--radius)}
+.review-fields legend {padding:0 6px}
+.review-evidence-list {display:grid;gap:8px;max-height:13rem;overflow:auto;overflow-wrap:anywhere}
+.review-record-content {max-height:12rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+#knowledgeReviewHistory {margin-top:16px;overflow-wrap:anywhere}
+#knowledgeReviewScope {overflow-wrap:anywhere}
 #knowledgeDocuments {list-style:none;padding:0}
 #knowledgeTitle:focus,#knowledgeChunkTitle:focus,#recordTitle:focus {outline:none}
 #knowledgeTitle:focus-visible,#knowledgeChunkTitle:focus-visible,#recordTitle:focus-visible {outline:2px solid var(--accent);outline-offset:4px}

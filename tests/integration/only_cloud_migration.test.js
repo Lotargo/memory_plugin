@@ -4,6 +4,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { createClient } from "@libsql/client";
 
 const root = fs.mkdtempSync(path.join(tmpdir(), "only-cloud-migration-"));
@@ -26,7 +27,7 @@ const { readMemory, writeMemory, listProjectStores, buildMemoryContent, slugify 
 const { ingestNote } = await import("../../mcp-server/ingest/pipeline.js");
 const { readBlob } = await import("../../mcp-server/storage/blob_store.js");
 const { readKnowledgeDocument } = await import("../../mcp-server/tools/core/knowledge_read_core.js");
-const { captureLocal, stateHash } = await import("../../mcp-server/admin/full_snapshot.js");
+const { captureLocal, TABLES, stateHash } = await import("../../mcp-server/admin/full_snapshot.js");
 const { CloudSnapshots } = await import("../../mcp-server/admin/cloud_snapshots.js");
 const { getQuickStats } = await import("../../mcp-server/cli/quick_stats.js");
 const { notebookOverview } = await import("../../mcp-server/services/notebook_service.js");
@@ -59,32 +60,66 @@ try {
 
   // Seed an isolated historical cloud schema without using a cloud working mode.
   const remotePath = path.join(root, "old-cloud.sqlite");
-  const source = await getDatabase(remotePath, "only-local");
+  const source = await getDatabase(path.join(root, "old-cloud-stage"), "only-local");
   const project = "git:example.com/old-project";
   const notebooks = new Map([
     ["global", buildMemoryContent("global", ["- [2026-10-03 10:00] **Cloud fact** — original cloud body <!-- id:cloud -->"])],
     [project, buildMemoryContent(project, ["- [2026-10-03 10:00] **Project fact** — project body <!-- id:project -->"])],
   ]);
   for (const [key, content] of notebooks) {
-    source.localDb.prepare("INSERT INTO notebooks VALUES (?,?,?)").run(key, content, Date.now());
     fs.writeFileSync(path.join(remoteDir, `${slugify(key)}.md`), content);
   }
   const note = await ingestNote({ title: "Portable cloud note", content: "RAW_CLOUD_SOURCE survives an explicit migration.",
     kind: "handoff", tags: ["migration"], customDb: source, customBlobDir: remoteBlobs, generateEmbeddings: false });
   const raw = await readBlob(note.blobHash, remoteBlobs);
-  const chunks = source.localDb.prepare("SELECT id FROM micro_chunks WHERE doc_id=?").all(note.docId);
-  source.localDb.prepare("UPDATE micro_chunks SET vector=? WHERE id=?").run(Buffer.from(new Float32Array([0.2, 0.7]).buffer), chunks[0].id);
-  source.localDb.prepare("INSERT INTO rag_blobs VALUES (?,?,?,?)").run(note.blobHash, gzipSync(raw).toString("base64"), Buffer.byteLength(raw), Date.now());
-  source.localDb.prepare("INSERT INTO project_identities VALUES (?,?,?,?,?)").run(project, "old-project", "example.com/old-project", 1, 1);
-  source.localDb.prepare("INSERT INTO project_aliases VALUES (?,?,?,?)").run("remote:example.com/old-project", project, "remote", 1);
-  source.localDb.prepare("INSERT INTO document_scopes VALUES (?,?,?)").run(note.docId, project, 1);
-  source.localDb.prepare("INSERT INTO knowledge_links VALUES (?,?,?,?,?,?,?,?,?,?)").run("legacy-link", "global", "original cloud body", note.docId, null, null, null, "SUPPORTS", null, 1);
-  const expected = captureLocal(source, remoteDir, remoteBlobs, getConfig());
-  source.close();
+  const chunks = await source.all("SELECT id FROM micro_chunks WHERE doc_id = $1", [note.docId]);
+  const { bufferToVectorLiteral } = await import("../../mcp-server/db/pg_vectors.js");
+  const testVecBuf = Buffer.from(new Float32Array([0.2, 0.7]).buffer);
+  await source.run("UPDATE micro_chunks SET vector = $1, embedding = $2::vector WHERE id = $3", [
+    testVecBuf,
+    bufferToVectorLiteral(testVecBuf),
+    chunks[0].id,
+  ]);
+  await source.run("INSERT INTO project_identities VALUES ($1,$2,$3,$4,$5)", [project, "old-project", "example.com/old-project", 1, 1]);
+  await source.run("INSERT INTO project_aliases VALUES ($1,$2,$3,$4)", ["remote:example.com/old-project", project, "remote", 1]);
+  await source.run("INSERT INTO document_scopes VALUES ($1,$2,$3)", [note.docId, project, 1]);
+  await source.run("INSERT INTO knowledge_links VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", ["legacy-link", "global", "original cloud body", note.docId, null, null, null, "SUPPORTS", null, 1]);
+  const expected = await captureLocal(source, remoteDir, remoteBlobs, getConfig());
+  await source.close();
+
+  const legacyCloudSqlite = new DatabaseSync(remotePath);
+  try {
+    legacyCloudSqlite.exec(`
+      CREATE TABLE project_identities (key TEXT PRIMARY KEY, name TEXT NOT NULL, primary_remote TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE project_aliases (alias TEXT PRIMARY KEY, identity_key TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE documents (id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, blob_hash TEXT NOT NULL, title TEXT, checksum TEXT NOT NULL, toc_json TEXT, metadata_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE sections (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, heading TEXT, breadcrumbs TEXT, content TEXT NOT NULL, token_count INTEGER NOT NULL);
+      CREATE TABLE medium_chunks (id TEXT PRIMARY KEY, section_id TEXT NOT NULL, doc_id TEXT NOT NULL, content TEXT NOT NULL, block_type TEXT NOT NULL, token_count INTEGER NOT NULL, created_at INTEGER);
+      CREATE TABLE micro_chunks (id TEXT PRIMARY KEY, section_id TEXT NOT NULL, doc_id TEXT NOT NULL, content TEXT NOT NULL, vector BLOB, token_count INTEGER NOT NULL, medium_id TEXT, retrieval_policy TEXT, policy_source_id TEXT);
+      CREATE TABLE document_scopes (doc_id TEXT NOT NULL, scope_key TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE knowledge_links (id TEXT PRIMARY KEY, fact_key TEXT NOT NULL, fact_text TEXT NOT NULL, doc_id TEXT NOT NULL, section_id TEXT, start_line INTEGER, end_line INTEGER, relation_type TEXT, metadata_json TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE graph_edges (source_id TEXT NOT NULL, target_id TEXT NOT NULL, relation_type TEXT NOT NULL, metadata_json TEXT, created_at INTEGER);
+      CREATE TABLE rag_document_tombstones (doc_id TEXT PRIMARY KEY, path TEXT, deleted_at INTEGER NOT NULL);
+      CREATE TABLE notebooks (key TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE rag_blobs (hash TEXT PRIMARY KEY, gzip_base64 TEXT NOT NULL, size_bytes INTEGER, created_at INTEGER);
+    `);
+    for (const [key, content] of notebooks) {
+      legacyCloudSqlite.prepare("INSERT INTO notebooks VALUES (?, ?, ?)").run(key, content, Date.now());
+    }
+    legacyCloudSqlite.prepare("INSERT INTO rag_blobs VALUES (?, ?, ?, ?)").run(note.blobHash, gzipSync(raw).toString("base64"), Buffer.byteLength(raw), Date.now());
+    for (const [table, columns] of Object.entries(TABLES)) {
+      const insert = legacyCloudSqlite.prepare(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
+      for (const row of expected.tables[table]) {
+        insert.run(...columns.map(c => c === "vector" ? Buffer.from(row[c], "base64") : row[c]));
+      }
+    }
+  } finally {
+    legacyCloudSqlite.close();
+  }
   client = createClient({ url: `file:${remotePath}` });
   local = await getMigrationDatabase();
   fs.writeFileSync(path.join(memoryDir, "global.md"), "# Local cache\n\n- [2026-10-03 10:00] incomplete local cache\n");
-  const initialCache = stateHash(captureLocal(local, memoryDir, BLOBS_DIR, getConfig()));
+  const initialCache = stateHash(await captureLocal(local, memoryDir, BLOBS_DIR, getConfig()));
   let calls = 0, interrupted = true;
   const cloud = {
     execute: request => { calls++; return client.execute(request); },
@@ -102,7 +137,7 @@ try {
   await assert.rejects(api.enable(), /Network interrupted/);
   assert.equal(getConfig().legacyCloudBackupRequired, true);
   assert.equal(getConfig().legacyCloudRestoreRequired, true);
-  assert.equal(stateHash(captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), initialCache);
+  assert.equal(stateHash(await captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), initialCache);
   assert.ok(api.state().records.some(r => r.source === "migration-local" && r.pinned));
 
   interrupted = false;
@@ -111,7 +146,7 @@ try {
   assert.equal(getConfig().mode, "only-local");
   assert.equal(getConfig().legacyCloudBackupRequired, false);
   assert.equal(getConfig().legacyCloudRestoreRequired, true);
-  assert.equal(stateHash(captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), initialCache, "download never applies cloud data automatically");
+  assert.equal(stateHash(await captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), initialCache, "download never applies cloud data automatically");
   assert.equal(stateHash((await api.load(prepared.cloudBackupId)).payload), stateHash(expected));
   const afterDownload = calls;
   assert.equal((await api.enable()).cloudBackupId, prepared.cloudBackupId);
@@ -133,8 +168,8 @@ try {
   assert.equal(preview.status, "preview");
   assert.equal(preview.replacement.notebookStores, 2);
   assert.equal(preview.replacement.documents, 1);
-  assert.equal(stateHash(captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), initialCache);
-  // A crash after the SQLite commit must finish configuration via the journal.
+  assert.equal(stateHash(await captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), initialCache);
+  // A crash after the PostgreSQL commit must finish configuration via the journal.
   api.saveConfig = () => { throw new Error("Configuration interrupted after restore commit"); };
   await assert.rejects(api.restore({ id: prepared.cloudBackupId, confirmToken: preview.confirmToken }), /Configuration interrupted/);
   assert.equal(getConfig().legacyCloudRestoreRequired, true);
@@ -146,7 +181,7 @@ try {
   assert.equal(getConfig().legacyCloudRestoreRequired, false);
   assert.equal(getConfig().legacyCloudBackupRequired, false);
   assert.equal(api.state().restoreJournal, undefined);
-  assert.equal(stateHash(captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), stateHash(expected));
+  assert.equal(stateHash(await captureLocal(local, memoryDir, BLOBS_DIR, getConfig())), stateHash(expected));
   assert.match((await readMemory("global"))[0], /original cloud body/);
   assert.ok((await readKnowledgeDocument({ docId: note.docId, scope: "global" })).content.includes("RAW_CLOUD_SOURCE"));
   assert.equal(calls, afterDownload, "preview, restoration and recovery are entirely local");
@@ -155,7 +190,7 @@ try {
   assert.equal((await client.execute("SELECT count(*) n FROM documents")).rows[0].n, 1, "legacy cloud data remains intact");
 
   // Exercise real entrypoints too: they open migration storage themselves.
-  api.close(); local.close(); closeDatabase();
+  await api.close(); await local.close(); await closeDatabase();
   fs.writeFileSync(configPath, JSON.stringify({ mode: "only-cloud", tursoUrl: `file:${remotePath}` }));
   const runCli = args => {
     const result = spawnSync(process.execPath, ["mcp-server/boot.js", "snapshots", ...args], {
@@ -174,7 +209,7 @@ try {
   assert.equal(runCli(["status"]).legacyCloudRestoreRequired, false);
   console.log("PASS: Cloud-only migration checks full Notebook/RAG/vector data, interruptions, explicit restore and local journal recovery.");
 } finally {
-  api?.close(); client?.close(); local?.close(); closeDatabase();
+  await api?.close(); client?.close(); await local?.close(); await closeDatabase();
   try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
   catch (error) { if (!["EPERM", "EBUSY"].includes(error.code)) throw error; }
 }

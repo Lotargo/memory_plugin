@@ -8,6 +8,18 @@ function normalizeResultMode(resultMode) {
 
 function formatTimestamp(value) {
   if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "bigint") {
+    const numeric = Number(value);
+    if (!Number.isSafeInteger(numeric)) return value.toString();
+    const date = new Date(numeric);
+    return Number.isNaN(date.getTime()) ? value.toString() : date.toISOString();
+  }
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+    const numeric = Number(value);
+    if (!Number.isSafeInteger(numeric)) return value.trim();
+    const date = new Date(numeric);
+    return Number.isNaN(date.getTime()) ? value : date.toISOString();
+  }
   const numeric = Number(value);
   const date = Number.isFinite(numeric) ? new Date(numeric) : new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();

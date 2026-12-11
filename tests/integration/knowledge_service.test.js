@@ -85,20 +85,43 @@ try {
   const db = (await import('../../mcp-server/db/database.js')).getDatabase;
   const currentDb = await db();
   const before = await service.readKnowledge({ scopeKey: f.a, docId: f.shared });
-  currentDb.localDb.exec('BEGIN IMMEDIATE');
-  await assert.rejects(service.readKnowledge({ scopeKey: f.a, docId: f.shared }), { code: 'BUSY' });
-  currentDb.localDb.exec('ROLLBACK');
-  await currentDb.prepare('UPDATE documents SET title = ? WHERE id = ?').run('Updated same timestamp', f.shared);
+  const lockClient = await currentDb.pool.connect();
+  const prevTimeout = process.env.MEMORY_PG_READ_LOCK_TIMEOUT_MS;
+  process.env.MEMORY_PG_READ_LOCK_TIMEOUT_MS = '100';
+  try {
+    await lockClient.query('BEGIN');
+    await lockClient.query('LOCK TABLE documents IN ACCESS EXCLUSIVE MODE');
+    await assert.rejects(service.readKnowledge({ scopeKey: f.a, docId: f.shared }), { code: 'BUSY' });
+    const { searchKnowledge } = await import('../../mcp-server/services/knowledge_search_service.js');
+    const { readNotebook } = await import('../../mcp-server/services/notebook_service.js');
+    const { runSingleRagQuery } = await import('../../mcp-server/tools/core/rag_query_core.js');
+    await assert.rejects(
+      searchKnowledge({ scopeKey: f.a, query: 'shared', searchMode: 'lexical', resultMode: 'snippet' }),
+      { code: 'BUSY' }
+    );
+    await assert.rejects(readNotebook({ key: f.a }), { code: 'BUSY' });
+    await assert.rejects(service.listKnowledgeLinks({ scopeKey: f.a, docId: f.shared }), { code: 'BUSY' });
+    await assert.rejects(
+      runSingleRagQuery({ query: 'Public', scope: 'global', generateEmbeddings: false }),
+      { code: 'BUSY' }
+    );
+  } finally {
+    if (prevTimeout === undefined) delete process.env.MEMORY_PG_READ_LOCK_TIMEOUT_MS;
+    else process.env.MEMORY_PG_READ_LOCK_TIMEOUT_MS = prevTimeout;
+    await lockClient.query('ROLLBACK').catch(() => {});
+    lockClient.release();
+  }
+  await currentDb.run('UPDATE documents SET title = $1 WHERE id = $2', ['Updated same timestamp', f.shared]);
   const after = await service.readKnowledge({ scopeKey: f.a, docId: f.shared });
   assert.notEqual(before.version, after.version);
   const section = (await service.readHierarchy({ scopeKey: f.a, docId: f.shared })).items[0];
   const otherSection = (await service.readHierarchy({ scopeKey: f.b, docId: f.privateB })).items[0];
   const micro = (await service.readHierarchy({ scopeKey: f.a, docId: f.shared, level: 'micro' })).items[0];
-  await currentDb.prepare('UPDATE micro_chunks SET section_id = ? WHERE id = ?').run(otherSection.id, micro.id);
+  await currentDb.run('UPDATE micro_chunks SET section_id = $1 WHERE id = $2', [otherSection.id, micro.id]);
   const broken = await service.readChunk({ scopeKey: f.a, docId: f.shared, level: 'micro', chunkId: micro.id });
   assert.equal(broken.parentState, 'missing_or_foreign_section'); assert.equal(broken.section_id, null);
-  await currentDb.prepare('UPDATE micro_chunks SET section_id = ? WHERE id = ?').run(section.id, micro.id);
-  const row = await currentDb.prepare('SELECT blob_hash FROM documents WHERE id = ?').get(f.remote);
+  await currentDb.run('UPDATE micro_chunks SET section_id = $1 WHERE id = $2', [section.id, micro.id]);
+  const row = await currentDb.get('SELECT blob_hash FROM documents WHERE id = $1', [f.remote]);
   const blobPath = getBlobPath(row.blob_hash);
   writeFileSync(blobPath, gzipSync('tampered'));
   assert.equal((await service.readKnowledge({ scopeKey: f.ragOnly, docId: f.remote })).raw.state, 'corrupt');
@@ -107,25 +130,25 @@ try {
   assert.equal((await service.listKnowledge({ scopeKey: f.ragOnly })).items[0].rawState, 'missing');
   const { saveBlob } = await import('../../mcp-server/storage/blob_store.js');
   const crlf = await saveBlob('first\r\nsecond\r\nthird');
-  await currentDb.prepare('UPDATE documents SET blob_hash = ?, checksum = ? WHERE id = ?').run(crlf.hash, crlf.hash, f.remote);
+  await currentDb.run('UPDATE documents SET blob_hash = $1, checksum = $2 WHERE id = $3', [crlf.hash, crlf.hash, f.remote]);
   const numbered = await service.readKnowledge({ scopeKey: f.ragOnly, docId: f.remote, startLine: 2 });
   assert.equal(numbered.raw.text, 'second\nthird'); assert.equal(numbered.raw.lineStart, 2);
   const large = await saveBlob('x'.repeat(17000000));
-  await currentDb.prepare('UPDATE documents SET blob_hash = ?, checksum = ? WHERE id = ?').run(large.hash, large.hash, f.remote);
+  await currentDb.run('UPDATE documents SET blob_hash = $1, checksum = $2 WHERE id = $3', [large.hash, large.hash, f.remote]);
   assert.equal((await service.readKnowledge({ scopeKey: f.ragOnly, docId: f.remote })).raw.state, 'too_large');
-  const savedMicro = await currentDb.prepare('SELECT content, vector FROM micro_chunks WHERE id = ?').get(micro.id);
-  await currentDb.prepare('UPDATE micro_chunks SET content = ?, vector = ? WHERE id = ?').run('😀' + 'x'.repeat(25000), Buffer.alloc(16), micro.id);
+  const savedMicro = await currentDb.get('SELECT content, vector FROM micro_chunks WHERE id = $1', [micro.id]);
+  await currentDb.run('UPDATE micro_chunks SET content = $1, vector = $2 WHERE id = $3', ['😀' + 'x'.repeat(25000), Buffer.alloc(16), micro.id]);
   const unicode = await service.readChunk({ scopeKey: f.a, docId: f.shared, level: 'micro', chunkId: micro.id });
   assert.equal(unicode.vector.dimension, 4); assert.equal(unicode.vector.model, 'UNKNOWN');
   assert.equal(unicode.nextTextOffset, 20000);
   const tail = await service.readChunk({ scopeKey: f.a, docId: f.shared, level: 'micro', chunkId: micro.id, textOffset: unicode.nextTextOffset });
   assert.equal(unicode.text + tail.text, '😀' + 'x'.repeat(25000));
-  await currentDb.prepare('UPDATE micro_chunks SET content = ?, vector = ? WHERE id = ?').run(savedMicro.content, savedMicro.vector, micro.id);
-  const savedNote = await currentDb.prepare('SELECT title FROM documents WHERE id = ?').get(f.note);
-  await currentDb.prepare('UPDATE documents SET title = ? WHERE id = ?').run('T'.repeat(3000), f.note);
+  await currentDb.run('UPDATE micro_chunks SET content = $1, vector = $2 WHERE id = $3', [savedMicro.content, savedMicro.vector, micro.id]);
+  const savedNote = await currentDb.get('SELECT title FROM documents WHERE id = $1', [f.note]);
+  await currentDb.run('UPDATE documents SET title = $1 WHERE id = $2', ['T'.repeat(3000), f.note]);
   const bounded = await service.readKnowledge({ scopeKey: f.a, docId: f.note });
   assert.equal(bounded.title.length, 2000); assert.equal(bounded.metadataTruncated, true);
-  await currentDb.prepare('UPDATE documents SET title = ? WHERE id = ?').run(savedNote.title, f.note);
+  await currentDb.run('UPDATE documents SET title = $1 WHERE id = $2', [savedNote.title, f.note]);
   assert.equal(networkCalls, 0, 'All service reads and fixtures used zero network calls');
   assert.deepEqual(readdirSync(modelsDir), modelFilesBefore, 'Viewing does not download models');
   assert.equal(getModelRuntimeStatus().embedding.loaded, false);
@@ -180,5 +203,10 @@ try {
 } finally {
   globalThis.fetch = nativeFetch;
   if (app) await app.close();
-  closeDatabase(); rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  await closeDatabase();
+  if (!process.env.MEMORY_PG_TEST_URL) {
+    const { stopPgRuntime } = await import('../../mcp-server/db/pg_runtime.js');
+    await stopPgRuntime({ memoryDir: process.env.MEMORY_DIR }).catch(() => {});
+  }
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 }

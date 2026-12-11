@@ -9,9 +9,11 @@ import JSZip from 'jszip';
 import { MEMORY_DIR } from '../memory.js';
 import { nodeExecutable } from '../client_cli.js';
 import { getDatabase, BLOBS_DIR } from '../db/database.js';
+import { resolvePgBinaryDir } from '../db/pg_binary_manager.js';
 import { assertLocalMemoryReady } from '../config/config_manager.js';
 import { withSnapshotLock, atomicWrite } from '../storage/snapshot_lock.js';
 import { safeGunzip, getBlobPath, hashContent } from '../storage/blob_store.js';
+import { historyEpoch, historyState } from '../storage/knowledge_history.js';
 import { stateHash, sha256 } from '../admin/full_snapshot.js';
 import { serviceError } from './notebook_service.js';
 
@@ -52,8 +54,11 @@ async function runDiagnostic() {
   if (dirname(actual) !== parent || !relative(parent, actual).startsWith('memory-diagnostic-')) fail('UNSUPPORTED', 'Cannot verify the isolated diagnostic directory.');
   // Only OS/runtime variables are inherited; user/client/cloud configuration is isolated.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(path|systemroot|windir|temp|tmp|lang|lc_all)$/i.test(key)));
+  const testPgUrl = process.env.MEMORY_PG_TEST_URL?.trim();
   Object.assign(env, { HOME: actual, USERPROFILE: actual, MEMORY_DIR: join(actual,'memory'), CODEX_HOME: join(actual,'codex'),
     OPENCODE_CONFIG_DIR: join(actual,'opencode'), CLAUDE_CONFIG_DIR: join(actual,'claude'), XDG_CONFIG_HOME: join(actual,'config'),
+    MEMORY_PG_BIN_DIR: resolvePgBinaryDir(),
+    ...(testPgUrl ? { MEMORY_PG_TEST_URL: testPgUrl } : {}),
     MEMORY_DIAGNOSTIC_ISOLATED: '1', MEMORY_DISABLE_PERSONA_SYNC: '1', MEMORY_DISABLE_BACKGROUND_SYNC: '1',
     MEMORY_DISABLE_WEB_AUTOSTART: '1', MEMORY_LOG_LEVEL: 'silent', HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1' });
   let result;
@@ -121,8 +126,11 @@ async function archive(id) {
   }
   return { record, data };
 }
-function referenced(sql) {
-  const rows = sql.prepare('SELECT id,blob_hash FROM documents ORDER BY id').all();
+async function referenced(db) {
+  const rows = await db.all('SELECT id, blob_hash FROM documents ORDER BY id');
+  if (await historyState(db)) rows.push(...await db.all(
+    'SELECT event_id AS id, blob_hash FROM knowledge_history WHERE blob_hash IS NOT NULL ORDER BY event_id'
+  ));
   if (rows.some(row => !HASH.test(row.blob_hash))) fail('RECOVERY_REQUIRED', 'A document has an invalid blob hash; repair it before cleanup.');
   return { rows, hashes: new Set(rows.map(row => row.blob_hash)) };
 }
@@ -149,8 +157,8 @@ function inventory(refs) {
   }
   return { files, skipped };
 }
-async function prepare(input, sql) {
-  const refs = referenced(sql), history = listReceipts(); let files = [], skipped = [], saved;
+async function prepare(input, db) {
+  const refs = await referenced(db), history = listReceipts(); let files = [], skipped = [], saved;
   if (input.operation === 'cleanup-blobs') {
     if (history.some(item => item.unavailable || item.phase !== 'completed')) fail('RECOVERY_REQUIRED', 'Resolve the interrupted CAS operation with reviewed resume or restore before new cleanup.');
     ({ files, skipped } = inventory(refs));
@@ -176,7 +184,7 @@ async function prepare(input, sql) {
     changed: files.length, bytes: files.reduce((n,item) => n + item.bytes, 0), canApply: true,
     observedAt: new Date().toISOString(), notice };
   view.previewToken = stateHash([input.operation, input.backupId || null, saved?.record.backupChecksum || null, refs.rows, files, skipped,
-    history.map(item => [item.operationId,item.status,item.phase])]);
+    history.map(item => [item.operationId,item.status,item.phase]), await historyEpoch(db)]);
   return { view, saved };
 }
 export async function diagnosticsRequest(input, { afterBackup, afterFile, beforeRestore } = {}) {
@@ -184,16 +192,16 @@ export async function diagnosticsRequest(input, { afterBackup, afterFile, before
   if (input.action === 'run') return runDiagnostic();
   assertLocalMemoryReady();
   return withSnapshotLock(MEMORY_DIR, async () => {
-    const db = await getDatabase(), sql = db.localDb;
+    const db = await getDatabase();
     if (input.action === 'receipt') return receipt(input.operationId);
     if (input.action === 'status') {
-      const { files, skipped } = inventory(referenced(sql)), history = listReceipts();
+      const { files, skipped } = inventory(await referenced(db)), history = listReceipts();
       return { scope: 'all-local-cas', unusedFiles: files.length, unusedBytes: files.reduce((n,item) => n + item.bytes,0), skipped,
         receipts: history, recoveryRequired: history.some(item => item.unavailable || item.phase !== 'completed'),
         limits: { files: FILE_LIMIT, compressedBytes: BYTE_LIMIT, unpackedBytes: RAW_LIMIT }, notice, observedAt: new Date().toISOString(), localOnly: true };
     }
     const target = { operation: input.operation, ...(input.backupId ? { backupId: input.backupId } : {}) };
-    const prepared = await prepare(target, sql), view = prepared.view;
+    const prepared = await prepare(target, db), view = prepared.view;
     if (input.action === 'preview') return view;
     if (input.confirm !== true) fail('CONFIRMATION', 'Review and explicitly confirm the exact CAS operation.');
     if (input.previewToken !== view.previewToken) fail('CONFLICT', 'CAS files, references or recovery state changed. Review again.');
@@ -210,7 +218,7 @@ export async function diagnosticsRequest(input, { afterBackup, afterFile, before
     }
     // Revalidate after asynchronous backup, before recording any deletion intent.
     if (afterBackup) await afterBackup();
-    if ((await prepare(target, sql)).view.previewToken !== view.previewToken) fail('CONFLICT', 'CAS changed during backup. No cleanup was performed.');
+    if ((await prepare(target, db)).view.previewToken !== view.previewToken) fail('CONFLICT', 'CAS changed during backup. No cleanup was performed.');
     const record = { format: 'memory-cas-receipt', operationId, operation: input.operation, backupId, backupChecksum,
       files: prepared.saved?.record.files || view.files, status: 'pending', phase: 'running', completed: 0,
       changed: view.changed, skipped: view.skipped, backup: paths(backupId).zip, observedAt: new Date().toISOString() };
@@ -231,7 +239,7 @@ export async function diagnosticsRequest(input, { afterBackup, afterFile, before
             safe(file); fs.linkSync(staged, file);
           } finally { if (fs.existsSync(staged)) fs.unlinkSync(staged); }
         } else {
-          if (referenced(sql).hashes.has(item.hash) || !fs.existsSync(file) || sha256(fs.readFileSync(file)) !== item.checksum) fail('CONFLICT', 'A cleanup target changed. Resume from a fresh review.');
+          if ((await referenced(db)).hashes.has(item.hash) || !fs.existsSync(file) || sha256(fs.readFileSync(file)) !== item.checksum) fail('CONFLICT', 'A cleanup target changed. Resume from a fresh review.');
           fs.unlinkSync(file);
         }
         record.completed++; saveReceipt(record); if (afterFile) await afterFile(record.completed);

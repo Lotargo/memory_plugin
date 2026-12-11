@@ -1,13 +1,15 @@
 // Structured Notebook contract shared by local adapters. No HTTP or UI rules.
 import { readFile } from "node:fs/promises";
 import { readMemory, writeMemory, listProjectStores, MEMORY_DIR, GLOBAL_KEY, notebookVersion, memoryFileName, today } from "../memory.js";
-import { parseFactEntry, factTitle, factBody, factMeta, formatFactEntry, withMeta, isDirectiveFact, isDisabledFact, isExpiredLine, isSuperseded, nextFactId, ttlMs } from "../fact_format.js";
+import { parseFactEntry, factTitle, factBody, factMeta, formatFactEntry, withMeta, isDirectiveFact, isDisabledFact, isExpiredLine, isSuperseded, isRetractedFact, nextFactId, ttlMs } from "../fact_format.js";
 import { getConfig, assertStorageMode, assertLocalMemoryReady } from "../config/config_manager.js";
 import { getDatabase } from "../db/database.js";
+import { safeJsonStringify } from "../db/pg_database.js";
 import { listIdentities } from "../identity.js";
 import { syncPersonaPrompts } from "../prompt_manager.js";
 import { withSnapshotLock } from "../storage/snapshot_lock.js";
 import { hasKnowledgeSchema } from '../storage/knowledge_schema.js';
+import { runBoundedRead } from './knowledge_service.js';
 
 export function serviceError(code, message) { return Object.assign(new Error(message), { code }); }
 
@@ -20,7 +22,11 @@ function requireLocalMode() {
 export async function listNotebookTargets() {
   requireLocalMode();
   const stores = await listProjectStores();
-  const identities = await listIdentities(await getDatabase());
+  const db = await getDatabase();
+  const { identities, ragScopes } = await runBoundedRead(db, async (tx) => ({
+    identities: await listIdentities(tx),
+    ragScopes: await tx.all("SELECT DISTINCT scope_key FROM document_scopes ORDER BY scope_key"),
+  }));
   const targets = [{ key: GLOBAL_KEY, name: "Глобальная память", aliases: [], legacy: false }];
   for (const store of stores) {
     const identity = identities.find(item => item.key === store.key);
@@ -31,7 +37,6 @@ export async function listNotebookTargets() {
     if (!targets.some(item => item.key === identity.key)) targets.push({ key: identity.key, name: identity.name, aliases: identity.aliases, legacy: false });
   }
   // A RAG-only project remains selectable without a local checkout/Notebook.
-  const ragScopes = await (await getDatabase()).prepare("SELECT DISTINCT scope_key FROM document_scopes ORDER BY scope_key").all();
   for (const { scope_key: key } of ragScopes) {
     if (!targets.some(item => item.key === key)) targets.push({ key, name: key, aliases: [], legacy: false, notebookAvailable: false });
   }
@@ -59,7 +64,8 @@ function record(line, index, links) {
   return { ref: meta.id ? `id:${meta.id}` : `legacy:${index}`, id: meta.id || null, title: factTitle(line), body: factBody(line),
     fingerprint: notebookVersion([line]),
     date: parsed.date, time: parsed.time, meta, kind: isDirectiveFact(line) ? "directive" : "fact",
-    reasons: [isExpiredLine(line) && "expired", isSuperseded(line) && "superseded", isDisabledFact(line) && "disabled"].filter(Boolean),
+    reasons: [isExpiredLine(line) && "expired", isSuperseded(line) && "superseded", isDisabledFact(line) && "disabled",
+      isRetractedFact(line) && "retracted"].filter(Boolean),
     links: links.filter(link => link.fact_id ? meta.id === link.fact_id : link.fact_text === factBody(line) || link.fact_text === parsed.text).map(link => ({ id: link.id, docId: link.doc_id, title: link.doc_title, startLine: link.start_line, endLine: link.end_line, visible: !!link.visible, status: link.resolvedStatus || 'needs_review', factRef: link.fact_id ? `id:${link.fact_id}` : null })) };
 }
 
@@ -92,14 +98,30 @@ export async function readNotebookCollection() {
 async function readNotebookLocked({ key }) {
   const target = await requireTarget(key);
   const entries = target.notebookAvailable === false ? [] : await readMemory(key);
-  const links = await (await getDatabase()).prepare(`SELECT k.*, d.title AS doc_title,
-    EXISTS (SELECT 1 FROM document_scopes ds WHERE ds.doc_id = k.doc_id AND ds.scope_key IN (?, 'global')) AS visible
-    FROM knowledge_links k LEFT JOIN documents d ON d.id = k.doc_id WHERE k.fact_key = ?`).all(key, key);
-  const { resolvedLinkState } = await import('./knowledge_links_service.js');
-  const sql = (await getDatabase()).localDb;
-  const safeLinks = links.map(link => ({ ...link, doc_title: link.visible ? link.doc_title : null,
-    resolvedStatus: hasKnowledgeSchema(sql) ? resolvedLinkState(sql, link).status : 'needs_review' }));
-  const version = hasKnowledgeSchema(sql) ? notebookVersion([JSON.stringify(entries), JSON.stringify(safeLinks.sort((a, b) => a.id.localeCompare(b.id)))]) : notebookVersion(entries);
+  const db = await getDatabase();
+  const { safeLinks, hasK2 } = await runBoundedRead(db, async (tx) => {
+    const links = await tx.all(
+      `SELECT k.*, d.title AS doc_title,
+        EXISTS (SELECT 1 FROM document_scopes ds WHERE ds.doc_id = k.doc_id AND ds.scope_key IN ($1, 'global')) AS visible
+       FROM knowledge_links k LEFT JOIN documents d ON d.id = k.doc_id
+       WHERE k.fact_key = $1`,
+      [key]
+    );
+    const hasSchema = await hasKnowledgeSchema(tx);
+    const resolvedLinkState = hasSchema ? (await import('./knowledge_links_service.js')).resolvedLinkState : null;
+    const rows = [];
+    for (const link of links) {
+      rows.push({
+        ...link,
+        doc_title: link.visible ? link.doc_title : null,
+        resolvedStatus: hasSchema ? (await resolvedLinkState(tx, link)).status : 'needs_review',
+      });
+    }
+    return { safeLinks: rows, hasK2: hasSchema };
+  });
+  const version = hasK2
+    ? notebookVersion([JSON.stringify(entries), safeJsonStringify(safeLinks.sort((a, b) => a.id.localeCompare(b.id)))])
+    : notebookVersion(entries);
   return { target, readOnly: target.notebookAvailable === false, version, records: entries.map((line, index) => record(line, index, safeLinks)), observedAt: new Date().toISOString() };
 }
 
@@ -124,7 +146,7 @@ function textField(value, label, { empty = false, max = 50000 } = {}) {
   return value.trim();
 }
 
-function editedLine(line, input, entries) {
+function editedLine(line, input, entries, newId) {
   const parsed = line ? parseFactEntry(line) : null;
   if (line && !parsed) throw serviceError("UNSUPPORTED", "Malformed legacy record must be repaired before editing.");
   const allowed = new Set(["title", "body", "kind", "tags", "ttl", "keep", "disabled"]);
@@ -149,11 +171,33 @@ function editedLine(line, input, entries) {
     meta.ttl = textField(input.ttl, "TTL", { empty: true, max: 20 });
     if (meta.ttl && !(ttlMs(meta.ttl) > 0)) throw serviceError("INVALID", "TTL must be positive, e.g. 90d, 2w or 24h.");
   }
-  if (!meta.id) meta.id = nextFactId(entries);
+  if (!meta.id) meta.id = newId ?? nextFactId(entries);
   const [date, time] = today().split(" ");
   const result = formatFactEntry({ date: parsed?.date || date, time: parsed?.time || time, text: `**${title}** — ${body}`, meta });
   if (meta.disabled && !isDirectiveFact(result)) throw serviceError("INVALID", "Only directives can be disabled. Enable it before changing its kind.");
   return result;
+}
+
+function requireUniqueBody(entries, line) {
+  if (entries.some(item => factBody(item).toLowerCase().trim() === factBody(line).toLowerCase().trim())) {
+    throw serviceError('INVALID', 'A record with this body already exists in this store.');
+  }
+}
+
+export function planNotebookSupersede(entries, line, fields, replacementId) {
+  if (!parseFactEntry(line) || isSuperseded(line)) {
+    throw serviceError('CONFLICT', 'This record is malformed or already superseded. Reload before replacing it.');
+  }
+  if (replacementId && entries.some(item => factMeta(item).id === replacementId)) {
+    throw serviceError('CONFLICT', 'The replacement ID already exists. Review a new replacement.');
+  }
+  const replacement = editedLine(null, fields, entries, replacementId);
+  requireUniqueBody(entries, replacement);
+  const oldId = factMeta(line).id || nextFactId([...entries, replacement]);
+  return {
+    retired: withMeta(line, { id: oldId, supersededBy: factMeta(replacement).id }),
+    replacement: withMeta(replacement, { supersedes: oldId }),
+  };
 }
 
 // Optimistic whole-store version protects ID-less legacy rows and previews too.
@@ -167,7 +211,8 @@ async function mutateLocked({ key, expectedVersion, action, ref, fields, confirm
   const target = await requireTarget(key);
   if (target.notebookAvailable === false) throw serviceError("UNSUPPORTED", "This scope has knowledge only. Register its Git identity before creating Notebook records.");
   const entries = await readMemory(key);
-  const fileVersion = notebookVersion(entries), migrated = hasKnowledgeSchema(await getDatabase());
+  const db = await getDatabase();
+  const fileVersion = notebookVersion(entries), migrated = await hasKnowledgeSchema(db);
   const currentVersion = migrated ? (await readNotebook({ key })).version : fileVersion;
   if (typeof expectedVersion !== "string" || expectedVersion !== currentVersion) throw serviceError("CONFLICT", "Notebook or its links changed. Reload and review your edit again.");
   if (!["create", "update", "delete", "supersede"].includes(action)) throw serviceError("INVALID", "Unknown action.");
@@ -179,26 +224,26 @@ async function mutateLocked({ key, expectedVersion, action, ref, fields, confirm
     index = matches[0].i;
   }
   const oldLine = entries[index];
-  if (action === 'supersede' && (!parseFactEntry(oldLine) || isSuperseded(oldLine))) {
-    throw serviceError('CONFLICT', 'This record is malformed or already superseded. Reload before replacing it.');
-  }
-  let nextLine = action === "delete" ? null : editedLine(action === 'supersede' ? null : oldLine, fields, entries);
-  if (["create", "supersede"].includes(action) && entries.some(line => factBody(line).toLowerCase().trim() === factBody(nextLine).toLowerCase().trim())) {
-    throw serviceError("INVALID", "A record with this body already exists in this store.");
-  }
+  let nextLine;
   if (action === 'supersede') {
-    const oldId = factMeta(oldLine).id || nextFactId([...entries, nextLine]);
-    nextLine = withMeta(nextLine, { supersedes: oldId });
-    entries[index] = withMeta(oldLine, { id: oldId, supersededBy: factMeta(nextLine).id });
+    const { retired, replacement } = planNotebookSupersede(entries, oldLine, fields);
+    nextLine = replacement;
+    entries[index] = retired;
     entries.push(nextLine);
+  } else {
+    nextLine = action === 'delete' ? null : editedLine(oldLine, fields, entries);
+    if (action === 'create') requireUniqueBody(entries, nextLine);
   }
   if (action === "delete") {
     if (confirmDelete !== true) throw serviceError("CONFIRMATION", "Confirm deletion of this record in this store.");
     if (factMeta(oldLine).keep === "1" && confirmProtected !== true) throw serviceError("CONFIRMATION", "Separately confirm deletion of this protected record.");
   }
-  if (oldLine && action !== 'supersede' && !hasKnowledgeSchema(await getDatabase())) {
+  if (oldLine && action !== 'supersede' && !migrated) {
     const oldText = parseFactEntry(oldLine)?.text || oldLine;
-    const rows = await (await getDatabase()).prepare("SELECT id, fact_text FROM knowledge_links WHERE fact_key = ? AND (fact_text = ? OR fact_text = ?)").all(key, factBody(oldLine), oldText);
+    const rows = await db.all(
+      "SELECT id, fact_text FROM knowledge_links WHERE fact_key = $1 AND (fact_text = $2 OR fact_text = $3)",
+      [key, factBody(oldLine), oldText]
+    );
     if (rows.length && (action === "delete" || factBody(oldLine) !== factBody(nextLine) || (rows.some(row => row.fact_text === oldText) && oldText !== parseFactEntry(nextLine).text))) {
       throw serviceError("UNSUPPORTED", "This record has source links. Changes to linked text and deletion await the shared link migration service; metadata can be edited.");
     }

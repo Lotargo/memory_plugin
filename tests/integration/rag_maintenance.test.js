@@ -26,15 +26,22 @@ const apply=(view,hooks)=>request({action:'apply',operation:view.operation,...(v
 const stage=snapshot=>request({action:'stage',fileName:'fixture.json',data:Buffer.from(JSON.stringify(snapshot)).toString('base64')});
 let app;
 try {
-  getConfig();const f=await createKnowledgeFixture();const db=f.db,sql=db.localDb;
+  getConfig();const f=await createKnowledgeFixture();const db=f.db,sql=db;
   await rejects(()=>preview(),'MIGRATION_REQUIRED');await migrateKnowledge();
   const readCurrent=()=>captureLocal(db,process.env.MEMORY_DIR,BLOBS_DIR,getConfig());
+  const checkForeignKeys=async()=>[
+    ...(await sql.all('SELECT id FROM sections s WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.doc_id)')),
+    ...(await sql.all('SELECT id FROM medium_chunks m WHERE NOT EXISTS (SELECT 1 FROM sections s WHERE s.id = m.section_id) OR NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = m.doc_id)')),
+    ...(await sql.all('SELECT id FROM micro_chunks c WHERE NOT EXISTS (SELECT 1 FROM sections s WHERE s.id = c.section_id) OR NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = c.doc_id)')),
+    ...(await sql.all('SELECT doc_id FROM document_scopes ds WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = ds.doc_id)')),
+    ...(await sql.all('SELECT id FROM knowledge_links kl WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = kl.doc_id)')),
+  ];
   const notebooks=new Map(['global',f.a,f.b].map(key=>[key,fs.readFileSync(storeFilePath(key))]));
-  const before=readCurrent(),exported=await request({action:'export'});
+  const before=await readCurrent(),exported=await request({action:'export'});
   assert.ok(fs.existsSync(exported.outputPath));const downloaded=await request({action:'download',snapshotId:exported.snapshotId});
   const {safeGunzip}=await import('../../mcp-server/storage/blob_store.js');const source=JSON.parse(safeGunzip(Buffer.from(downloaded.data,'base64')));
   assert.equal(source.version,4);assert.equal(source.documents.length,5);assert.equal(source.notebooks,undefined);assert.equal(source.project_identities,undefined);
-  assert.equal(source.embedding_settings.embeddingModel,getConfig().embeddingModel);assert.equal(stateHash(readCurrent()),stateHash(before));
+  assert.equal(source.embedding_settings.embeddingModel,getConfig().embeddingModel);assert.equal(stateHash(await readCurrent()),stateHash(before));
   await rejects(()=>request({action:'stage',fileName:'../x.json',data:'e30='}),'INVALID');
   await rejects(()=>request({action:'status',path:'arbitrary'}),'INVALID');await rejects(()=>request({action:'__proto__'}),'INVALID');
   await rejects(()=>preview({operation:'reset',mode:'replace'}),'INVALID');
@@ -57,7 +64,7 @@ try {
   for(const link of legacy.knowledge_links)for(const key of ['fact_id','revision','status','source_revision'])delete link[key];
   const legacyId=(await stage(legacy)).snapshotId,legacyView=await preview({operation:'import',snapshotId:legacyId,mode:'replace'});assert.ok(legacyView.incomingDocuments.every(doc=>doc.scopes.includes('global')));
   const staged=await stage(source),target={operation:'import',snapshotId:staged.snapshotId,mode:'merge'};
-  const view=await preview(target);assert.equal(stateHash(readCurrent()),stateHash(before));
+  const view=await preview(target);assert.equal(stateHash(await readCurrent()),stateHash(before));
   await rejects(async()=>request({action:'apply',operation:'reset',previewToken:(await preview()).previewToken}),'CONFIRMATION');
   // Merge replaces whole document hierarchies, while preserving other docs.
   await ingestDocument({path:'global.md',title:'New source',content:'# New\n\nNewsearchterm.\n\n## Extra\n\nOld stale children must disappear.',projectScope:'global',generateEmbeddings:false});
@@ -65,49 +72,49 @@ try {
   const extra=await ingestDocument({path:'extra.md',title:'Keep extra',content:'# Extra\n\nKeep this document.',projectScope:f.b,generateEmbeddings:false});
   const fresh=await preview(target),saved=await apply(fresh);
   assert.equal(saved.status,'saved');assert.ok(fs.existsSync(saved.backup));assert.equal(saved.notebookChanged,false);
-  assert.deepEqual(sql.prepare('SELECT id FROM sections WHERE doc_id=? ORDER BY id').all(f.global).map(row=>row.id),source.sections.filter(row=>row.doc_id===f.global).map(row=>row.id).sort());
-  assert.equal(sql.prepare('SELECT 1 FROM documents WHERE id=?').get(extra.docId)[1],1);
-  assert.equal(sql.prepare("SELECT count(*) n FROM micro_chunks_fts WHERE micro_chunks_fts MATCH 'Newsearchterm'").get().n,0);
-  assert.equal(sql.prepare('SELECT count(*) n FROM micro_chunks_fts').get().n,sql.prepare('SELECT count(*) n FROM micro_chunks').get().n);
-  assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
+  assert.deepEqual((await sql.all('SELECT id FROM sections WHERE doc_id = $1 ORDER BY id', [f.global])).map(row=>row.id),source.sections.filter(row=>row.doc_id===f.global).map(row=>row.id).sort());
+  assert.equal((await sql.get('SELECT 1 AS found FROM documents WHERE id = $1', [extra.docId])).found,1);
+  assert.equal((await sql.get("SELECT count(*) AS n FROM micro_chunks WHERE fts_en @@ plainto_tsquery('english', 'Newsearchterm')")).n,0);
+  assert.equal((await sql.get('SELECT count(*) AS n FROM micro_chunks WHERE fts_en IS NOT NULL')).n,(await sql.get('SELECT count(*) AS n FROM micro_chunks')).n);
+  assert.deepEqual(await checkForeignKeys(),[]);
   for(const [key,bytes]of notebooks)assert.deepEqual(fs.readFileSync(storeFilePath(key)),bytes);
   assert.deepEqual(await request({action:'receipt',operationId:saved.operationId}),saved);
   // Foreign/mismatched stable IDs never become a valid link on this machine.
   const foreign=structuredClone(source);foreign.knowledge_links[0].fact_id='same';foreign.knowledge_links[0].fact_text='Foreign body';foreign.knowledge_links[0].status='valid';foreign.knowledge_links[0].source_revision=1;
   const foreignId=(await stage(foreign)).snapshotId,foreignView=await preview({operation:'import',snapshotId:foreignId,mode:'merge'});
   assert.ok(foreignView.linkReviews.some(row=>row.reason==='missing-or-different-notebook-fact'));
-  await apply(foreignView);const foreignLink=sql.prepare('SELECT * FROM knowledge_links WHERE id=?').get(foreign.knowledge_links[0].id);assert.equal(foreignLink.fact_id,null);assert.equal(foreignLink.status,'needs_review');
+  await apply(foreignView);const foreignLink=await sql.get('SELECT * FROM knowledge_links WHERE id = $1', [foreign.knowledge_links[0].id]);assert.equal(foreignLink.fact_id,null);assert.equal(foreignLink.status,'needs_review');
   // Unknown/different embedding model clears imported vectors; no model load.
   const vectorSource=structuredClone(source);vectorSource.embedding_settings={embeddingModel:'different/model',vectorDimension:2};vectorSource.micro_chunks[0].vector=Buffer.from(new Float32Array([1,2]).buffer).toString('base64');
   const vectorId=(await stage(vectorSource)).snapshotId,vectorView=await preview({operation:'import',snapshotId:vectorId,mode:'replace'});assert.equal(vectorView.vectorsCleared,1);assert.ok(vectorView.documents.some(row=>row.id===extra.docId&&row.effect==='removed'));
-  const vectorSaved=await apply(vectorView);assert.equal(vectorSaved.reindexRequired,true);assert.equal(sql.prepare('SELECT length(vector) n FROM micro_chunks WHERE id=?').get(vectorSource.micro_chunks[0].id).n,0);
-  assert.equal(JSON.parse(sql.prepare('SELECT metadata_json FROM documents WHERE id=?').get(vectorSource.micro_chunks[0].doc_id).metadata_json).index_state,'lexical-only');
+  const vectorSaved=await apply(vectorView);assert.equal(vectorSaved.reindexRequired,true);assert.equal((await sql.get('SELECT octet_length(vector) AS n FROM micro_chunks WHERE id = $1', [vectorSource.micro_chunks[0].id])).n,0);
+  assert.equal(JSON.parse((await sql.get('SELECT metadata_json FROM documents WHERE id = $1', [vectorSource.micro_chunks[0].doc_id])).metadata_json).index_state,'lexical-only');
   const compatible=structuredClone(source),dimension=getConfig().vectorDimension||2,compatibleVector=new Float32Array(dimension);compatibleVector[0]=1;
   compatible.micro_chunks[0].vector=Buffer.from(compatibleVector.buffer).toString('base64');
   const compatibleDoc=compatible.documents.find(doc=>doc.id===compatible.micro_chunks[0].doc_id),meta=JSON.parse(compatibleDoc.metadata_json||'{}');
   meta.embedding_provenance={model:getConfig().embeddingModel,dimension};meta.index_state='dense';compatibleDoc.metadata_json=JSON.stringify(meta);
   const compatibleId=(await stage(compatible)).snapshotId,compatibleView=await preview({operation:'import',snapshotId:compatibleId,mode:'replace'});assert.equal(compatibleView.vectorsCleared,0);await apply(compatibleView);
-  assert.equal(sql.prepare('SELECT length(vector) n FROM micro_chunks WHERE id=?').get(compatible.micro_chunks[0].id).n,dimension*4);
+  assert.equal((await sql.get('SELECT octet_length(vector) AS n FROM micro_chunks WHERE id = $1', [compatible.micro_chunks[0].id])).n,dimension*4);
   // Corrupt staged bytes and missing local blobs abort before publication.
   const frozen=await preview(target),bytes=fs.readFileSync(staged.outputPath);fs.appendFileSync(staged.outputPath,'tamper');await rejects(()=>apply(frozen),'RECOVERY_REQUIRED');fs.writeFileSync(staged.outputPath,bytes);
   const blobPath=getBlobPath(source.documents[0].blob_hash),blobBytes=fs.readFileSync(blobPath);fs.unlinkSync(blobPath);await assert.rejects(()=>preview());fs.writeFileSync(blobPath,blobBytes);
   const stale=await preview();await writeMemory(f.a,[...(await readMemory(f.a)),'- [2026-10-05 00:00] Concurrent fact <!-- id:concurrent, kind:fact -->']);await rejects(()=>apply(stale),'CONFLICT');
   const race=await preview();await rejects(()=>apply(race,{afterBackup:()=>updateConfig({embeddingModel:'new/model'})}),'CONFLICT');updateConfig({embeddingModel:source.embedding_settings.embeddingModel});
   // Fault before COMMIT rolls back all tables/FTS and creates no saved receipt.
-  const rolled=readCurrent(),receiptCount=(await request({action:'status'})).receipts.length;
+  const rolled=await readCurrent(),receiptCount=(await request({action:'status'})).receipts.length;
   await assert.rejects(async()=>apply(await preview(),{beforeCommit:()=>{throw new Error('before commit');}}));
-  assert.equal(stateHash(readCurrent()),stateHash(rolled));assert.equal((await request({action:'status'})).receipts.length,receiptCount);
+  assert.equal(stateHash(await readCurrent()),stateHash(rolled));assert.equal((await request({action:'status'})).receipts.length,receiptCount);
   // Real process exit after COMMIT: reopen reads committed receipt and data.
   const crashView=await preview(),moduleUrl=new URL('../../mcp-server/services/rag_maintenance_service.js',import.meta.url).href;
   const crash=spawnSync(process.execPath,['--input-type=module','-e',`const {ragMaintenanceRequest}=await import(${JSON.stringify(moduleUrl)});await ragMaintenanceRequest(${JSON.stringify({action:'apply',operation:'reset',previewToken:crashView.previewToken,confirm:true})},{afterCommit:()=>process.exit(73)});`],{cwd:root,env:process.env,encoding:'utf8'});
-  assert.equal(crash.status,73,crash.stderr);assert.equal(sql.prepare('SELECT count(*) n FROM documents').get().n,0);assert.equal(sql.prepare('SELECT count(*) n FROM micro_chunks_fts').get().n,0);
+  assert.equal(crash.status,73,crash.stderr);assert.equal((await sql.get('SELECT count(*) AS n FROM documents')).n,0);assert.equal((await sql.get('SELECT count(*) AS n FROM micro_chunks')).n,0);
   const crashedReceipt=(await request({action:'status'})).receipts[0];assert.equal(crashedReceipt.operation,'reset');assert.equal(crashedReceipt.status,'saved');assert.ok(fs.existsSync(crashedReceipt.backup));
   const resetAgain=await preview();assert.equal(resetAgain.changed,false,'repeat reset preserves deletion history');assert.equal((await apply(resetAgain)).status,'unchanged');
-  assert.ok(fs.existsSync(blobPath),'reset preserves physical CAS files');assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
-  assert.equal(sql.prepare('SELECT count(*) n FROM project_identities').get().n,2);
-  const backups=new CloudSnapshots(),restore=await backups.restore({id:crashedReceipt.backupId});await backups.restore({id:crashedReceipt.backupId,confirmToken:restore.confirmToken});assert.equal(sql.prepare('SELECT count(*) n FROM documents').get().n,5);
+  assert.ok(fs.existsSync(blobPath),'reset preserves physical CAS files');assert.deepEqual(await checkForeignKeys(),[]);
+  assert.equal((await sql.get('SELECT count(*) AS n FROM project_identities')).n,2);
+  const backups=new CloudSnapshots(),restore=await backups.restore({id:crashedReceipt.backupId});await backups.restore({id:crashedReceipt.backupId,confirmToken:restore.confirmToken});assert.equal((await sql.get('SELECT count(*) AS n FROM documents')).n,5);
   // TUI cancellation and stale edits use the same service.
-  const ui={clear(){},log(){},waitForEnter:async()=>{},promptText:async()=> 'n'};const tuiBefore=stateHash(readCurrent());await handleRagMaintenanceAction('hard_reset',ui);assert.equal(stateHash(readCurrent()),tuiBefore);
+  const ui={clear(){},log(){},waitForEnter:async()=>{},promptText:async()=> 'n'};const tuiBefore=stateHash(await readCurrent());await handleRagMaintenanceAction('hard_reset',ui);assert.equal(stateHash(await readCurrent()),tuiBefore);
   const logs=[];await handleRagMaintenanceAction('hard_reset',{...ui,log:text=>logs.push(text),promptText:async()=>{updateConfig({embeddingModel:'tui/race'});return 'y';}});assert.ok(logs.some(text=>text.includes('CONFLICT')));updateConfig({embeddingModel:source.embedding_settings.embeddingModel});
   // Strict CLI routing and frozen local paths.
   assert.throws(()=>parseRagMaintenanceCommand(['preview','--operation','reset','--operation','reset']));
@@ -157,4 +164,4 @@ try {
   assert.equal((await fetch(`${app.origin}/api/rag-maintenance/download?snapshotId=${fileStage.snapshotId}&snapshotId=${fileStage.snapshotId}`,{headers})).status,400);
   const httpPreview=await (await fetch(`${app.origin}/api/rag-maintenance`,{method:'POST',headers,body:JSON.stringify({action:'preview',operation:'reset'})})).json();assert.equal(httpPreview.scope,'all-local-rag');
   console.log('PASS RAG maintenance: merge/replace/reset, scopes/links/FTS/vectors/provenance, staging, backup, CAS, real process exit/receipt/restore, CLI/TUI/MCP stdio/OpenCode V1/V2/HTTP, zero engine network');
-}finally{globalThis.fetch=nativeFetch;if(app)await app.close();closeDatabase();process.chdir(cwd);assert.ok(resolve(root).startsWith(resolve(tmpdir())));fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}
+}finally{globalThis.fetch=nativeFetch;if(app)await app.close();await closeDatabase();if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}process.chdir(cwd);assert.ok(resolve(root).startsWith(resolve(tmpdir())));fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}

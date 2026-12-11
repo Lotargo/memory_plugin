@@ -14,7 +14,7 @@ if (!isSupportedNodeVersion(process.versions.node)) {
     `  ║                                                                ║\n` +
     `  ║  Detected: Node.js ${process.versions.node.padEnd(44)}║\n` +
     `  ║                                                                ║\n` +
-    `  ║  SQLite FTS5 and the browser dependencies are required.      ║\n` +
+    `  ║  Modern Node.js and the browser dependencies are required.  ║\n` +
     `  ║  Supported range: ${SUPPORTED_NODE_RANGE.padEnd(39)}║\n` +
     `  ║  Node.js installation:                                        ║\n` +
     `  ║                                                                ║\n` +

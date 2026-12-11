@@ -81,7 +81,7 @@ try {
 
   // Ambiguous filenames are reported as omissions, never silently combined.
   await memory.writeMemory('ambiguous:key', ['- [2026-10-01 10:00] **Conflict** — Ambiguous storage']);
-  await (await getDatabase()).prepare('INSERT INTO document_scopes (doc_id, scope_key, created_at) VALUES (?, ?, ?)').run(doc.docId, 'ambiguous/key', new Date().toISOString());
+  await (await getDatabase()).run('INSERT INTO document_scopes (doc_id, scope_key, created_at) VALUES ($1, $2, $3)', [doc.docId, 'ambiguous/key', Date.now()]);
   const partial = await service.readNotebookCollection();
   assert.equal(partial.unavailable.length, 2);
   assert.ok(!partial.records.some(record => record.sourceKey.startsWith('ambiguous')));
@@ -104,6 +104,10 @@ try {
   console.log('PASS Notebook collection/replacement: exact ownership, legacy IDs, conflicts, links, active context, MCP/HTTP, omissions and local-only reads.');
 } finally {
   if (app) await app.close();
-  closeDatabase();
+  await closeDatabase();
+  if (!process.env.MEMORY_PG_TEST_URL) {
+    const { stopPgRuntime } = await import('../../mcp-server/db/pg_runtime.js');
+    await stopPgRuntime({ memoryDir: process.env.MEMORY_DIR }).catch(() => {});
+  }
   rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 }

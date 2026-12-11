@@ -1,7 +1,7 @@
 {
   "name": "@lotargo/memory_plugin",
-  "version": "1.7.2",
-  "description": "Local-first memory, hybrid RAG, and agent personalization for AI coding agents (OpenCode, Claude Code, Codex, Gemini CLI, Antigravity). MCP server + CLI with persistent context, document ingestion, vector + SQLite FTS5 retrieval, sync, setup, and safe uninstall.",
+  "version": "2.0.0-beta.1",
+  "description": "Local-first memory and hybrid RAG for AI coding agents. MCP server and CLI with a managed PostgreSQL and pgvector runtime, document ingestion, knowledge review, and optional backup snapshots.",
   "type": "module",
   "main": "opencode-plugin/main.js",
   "scripts": {
@@ -74,8 +74,8 @@
     "hybrid-search",
     "semantic-search",
     "embeddings",
-    "sqlite",
-    "fts5",
+    "postgresql",
+    "pgvector",
     "context"
   ],
   "author": "Lotargo",
@@ -84,7 +84,8 @@
     "node": "^22.16.0 || >=24.0.0"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "tag": "next"
   },
   "repository": {
     "type": "git",
@@ -101,13 +102,14 @@
     "@xmldom/xmldom": "0.8.15",
     "base64-js": "1.5.1",
     "dingbat-to-unicode": "1.0.1",
-    "dompurify": "3.4.16",
+    "dompurify": "3.5.1",
     "jszip": "^3.10.2",
     "katex": "0.19.0",
     "lop": "0.4.2",
     "marked": "18.0.14",
     "mermaid": "12.2.0",
     "pdf-parse": "^2.4.5",
+    "pg": "^8.23.1",
     "underscore": "1.13.8",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "xmlbuilder": "10.1.1",

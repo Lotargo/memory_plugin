@@ -3,15 +3,12 @@
 // ── Boot Guard ──────────────────────────────────────────────────────────────
 // This file is the true entry point for both `memory_plugin` and `memory-agent`
 // binaries.  Its sole purpose is to verify the Node.js version BEFORE the ESM
-// module graph is evaluated — because `mcp-server/index.js` transitively
-// imports `node:sqlite` (a built-in available only from Node 22.5.0), and ESM
-// static imports are hoisted, so a version check inside that file would never
-// execute.
+// module graph is evaluated, because downstream modules rely on modern Node.js
+// runtime features and ESM static imports are hoisted so a version check inside
+// the entry module would execute too late.
 //
-// By keeping this file free of any `node:sqlite` dependency we can print a
-// clear, actionable error message instead of the cryptic
-//   "No such built-in module: node:sqlite"
-// that users on Node 18/20/21 would otherwise see.
+// Keeping this guard dependency-free lets us print a clear, actionable error
+// message on unsupported Node.js versions.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { isSupportedNodeVersion, SUPPORTED_NODE_RANGE } from './codex_config.js';
@@ -24,7 +21,7 @@ if (!isSupportedNodeVersion(process.versions.node)) {
     `  ║                                                                ║\n` +
     `  ║  Detected: Node.js ${process.versions.node.padEnd(44)}║\n` +
     `  ║                                                                ║\n` +
-    `  ║  SQLite FTS5 and the browser dependencies are required.      ║\n` +
+    `  ║  Modern Node.js runtime and browser dependencies are required.   ║\n` +
     `  ║  Supported range: ${SUPPORTED_NODE_RANGE.padEnd(39)}║\n` +
     `  ║  Node.js installation:                                        ║\n` +
     `  ║                                                                ║\n` +
@@ -40,6 +37,11 @@ if (!isSupportedNodeVersion(process.versions.node)) {
 if (process.argv[2] === 'clients') {
   const { handleClientCommand } = await import('./cli/client_commands.js');
   await handleClientCommand(process.argv.slice(3));
+  process.exit(process.exitCode || 0);
+}
+if (process.argv[2] === 'pg') {
+  const { handlePgCommand } = await import('./cli/pg_commands.js');
+  await handlePgCommand(process.argv.slice(3));
   process.exit(process.exitCode || 0);
 }
 if (process.argv[2] === 'uninstall' && process.argv[3] && !process.argv[3].startsWith('-')) {
@@ -72,6 +74,10 @@ if (process.argv[2] === 'maintenance') {
 } else if (process.argv[2] === "knowledge") {
   const { handleKnowledgeCommand } = await import("./cli/knowledge_commands.js");
   await handleKnowledgeCommand(process.argv.slice(3));
+} else if (process.argv[2] === "hook") {
+  const { runSessionHookCli } = await import("./context/session_hook.js");
+  await runSessionHookCli(process.argv.slice(3));
+  process.exit(process.exitCode || 0);
 } else if (["web", "dashboard"].includes(process.argv[2])) {
   const { handleWebCommand } = await import("./cli/web_commands.js");
   await handleWebCommand(process.argv.slice(3));

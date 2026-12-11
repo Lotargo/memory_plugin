@@ -32,10 +32,10 @@ try {
   assert.equal(fs.readFileSync(configPath, "utf8"), original, "loading leaves the old configuration recoverable");
   const db = await getDatabase();
   assert.equal(db.cloudClient, null, "legacy configuration never opens a cloud connection");
-  db.localDb.exec("CREATE TABLE sync_queue(id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO sync_queue VALUES (1, 'old pending change')");
+  await db.exec("CREATE TABLE IF NOT EXISTS sync_queue(id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO sync_queue VALUES (1, 'old pending change')");
   await writeMemory("global", ["- [2026-10-03 10:00] **Local fact** — local content <!-- id:local -->"]);
   assert.equal((await readMemory("global")).length, 1);
-  assert.equal(db.localDb.prepare("SELECT count(*) n FROM sync_queue").get().n, 1, "local edits leave the old backlog untouched");
+  assert.equal((await db.get("SELECT count(*) n FROM sync_queue")).n, 1, "local edits leave the old backlog untouched");
   assert.equal(db.cloudClient, null);
   const beforeRejectedWrite = fs.readFileSync(configPath, "utf8");
   assert.throws(() => updateConfig({ mode: "hybrid-sync" }), /removed.*snapshots enable/);
@@ -82,10 +82,10 @@ try {
   assert.ok(local.record.pinned && cloud.record.pinned);
   assert.equal((await readMemory("global")).some(line => line.includes("cloud-only fact")), false);
   assert.deepEqual((await client.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => r.name), ["notebooks"], "transition never migrates or writes legacy cloud tables");
-  assert.equal(db.localDb.prepare("SELECT count(*) n FROM sync_queue").get().n, 1);
+  assert.equal((await db.get("SELECT count(*) n FROM sync_queue")).n, 1);
   console.log("PASS: Retired mode is offline; rejected setup, failed migration and separate pinned backups preserve both copies.");
 } finally {
-  api?.close(); client.close(); closeDatabase();
+  await api?.close(); client.close(); await closeDatabase();
   try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
   catch (error) { if (!["EPERM", "EBUSY"].includes(error.code)) throw error; }
 }

@@ -172,7 +172,7 @@ export async function handleStorageAction(value, config, stats) {
             console.log(`  - \x1b[1mToplevel Directory:\x1b[0m ${identity.toplevel}`);
 
             const db = await getDatabase();
-            const aliases = await db.prepare("SELECT alias, kind FROM project_aliases WHERE identity_key = ?;").all(identity.key);
+            const aliases = await db.all("SELECT alias, kind FROM project_aliases WHERE identity_key = $1;", [identity.key]);
             console.log(`\n  \x1b[1mActive Aliases:\x1b[0m`);
             for (const a of aliases) {
               console.log(`    - [${a.kind}] ${a.alias}`);
@@ -180,7 +180,7 @@ export async function handleStorageAction(value, config, stats) {
           } else {
             console.log("  No Git repository detected in the current directory.");
           }
-          console.log(`\n  \x1b[1mAll Known Project Identities in SQLite Registry:\x1b[0m`);
+          console.log(`\n  \x1b[1mAll Known Project Identities in PostgreSQL Registry:\x1b[0m`);
           const db = await getDatabase();
           const ids = await listIdentities(db);
           if (ids.length > 0) {
@@ -257,7 +257,7 @@ export async function handleStorageAction(value, config, stats) {
       let docRunning = true;
       while (docRunning) {
         const db = await getDatabase();
-        const docs = await db.prepare("SELECT id, title, path, created_at FROM documents ORDER BY created_at DESC").all();
+        const docs = await db.all("SELECT id, title, path, created_at FROM documents ORDER BY created_at DESC");
 
         if (!docs || docs.length === 0) {
           console.clear();
@@ -308,17 +308,17 @@ export async function handleStorageAction(value, config, stats) {
           items: [
             { label: "[INFO] View Details & Sections", value: "info", info: "Inspect micro-chunks and sections count" },
             { label: "[EXPORT JSON] Export Full Hierarchy to Pretty JSON", value: "export_json", info: "Export multiline JSON with doc metadata & all 3 hierarchy levels" },
-            { label: "[DELETE] Delete Document from RAG Base", value: "delete", info: "Purge document, FTS5 index & vectors" },
+            { label: "[DELETE] Delete Document from RAG Base", value: "delete", info: "Purge document, FTS index & vectors" },
             { label: "< Cancel / Back", value: "cancel" },
           ],
         });
 
         if (actionRes.action === "select" && actionRes.value === "info") {
-          const secCountRow = await db.prepare("SELECT COUNT(*) as cnt FROM sections WHERE doc_id = ?").get(targetDoc.id);
-          const secCount = secCountRow ? secCountRow.cnt : 0;
-          const chunkCountRow = await db.prepare("SELECT COUNT(*) as cnt FROM micro_chunks WHERE doc_id = ?").get(targetDoc.id);
-          const chunkCount = chunkCountRow ? chunkCountRow.cnt : 0;
-          const sampleSections = await db.prepare("SELECT heading FROM sections WHERE doc_id = ? LIMIT 5").all(targetDoc.id);
+          const secCountRow = await db.get("SELECT COUNT(*) as cnt FROM sections WHERE doc_id = $1", [targetDoc.id]);
+          const secCount = secCountRow ? Number(secCountRow.cnt) : 0;
+          const chunkCountRow = await db.get("SELECT COUNT(*) as cnt FROM micro_chunks WHERE doc_id = $1", [targetDoc.id]);
+          const chunkCount = chunkCountRow ? Number(chunkCountRow.cnt) : 0;
+          const sampleSections = await db.all("SELECT heading FROM sections WHERE doc_id = $1 LIMIT 5", [targetDoc.id]);
 
           console.clear();
           console.log(`\n  \x1b[1m\x1b[37mDOCUMENT DETAILS\x1b[0m\n`);
@@ -336,7 +336,7 @@ export async function handleStorageAction(value, config, stats) {
           await waitForEnter();
         } else if (actionRes.action === "select" && actionRes.value === "export_json") {
           const { exportDocumentToFile } = await import("../../ingest/exporter.js");
-          const outFile = exportDocumentToFile(targetDoc.id, null, db);
+          const outFile = await exportDocumentToFile(targetDoc.id, null, db);
           console.clear();
           console.log(`\n  \x1b[32m[OK] Full document JSON exported to:\x1b[0m`);
           console.log(`  \x1b[36m${outFile}\x1b[0m\n`);
@@ -352,10 +352,10 @@ export async function handleStorageAction(value, config, stats) {
     }
     case "reindex_embeddings": {
       const db = await getDatabase();
-      const chunkCountRow = await db.prepare("SELECT COUNT(*) as cnt FROM micro_chunks").get();
-      const chunkCount = chunkCountRow ? chunkCountRow.cnt : 0;
-      const docCountRow = await db.prepare("SELECT COUNT(*) as cnt FROM documents").get();
-      const docCount = docCountRow ? docCountRow.cnt : 0;
+      const chunkCountRow = await db.get("SELECT COUNT(*) as cnt FROM micro_chunks");
+      const chunkCount = chunkCountRow ? Number(chunkCountRow.cnt) : 0;
+      const docCountRow = await db.get("SELECT COUNT(*) as cnt FROM documents");
+      const docCount = docCountRow ? Number(docCountRow.cnt) : 0;
 
       if (chunkCount === 0) {
         console.clear();

@@ -22,7 +22,6 @@ export async function testDualLayerArchitecture() {
   printRichPanel("DUAL-LAYER VERIFICATION SUITE", "Layer 1: Notebook Facts vs Layer 2: RAG Engine");
 
   const TEST_DIR = join(tmpdir(), `memory_test_dual_layer_${Date.now()}`);
-  const TEST_DB_PATH = join(TEST_DIR, "test_dual_layer.sqlite");
   const TEST_BLOB_DIR = join(TEST_DIR, "blobs");
 
   const results = {
@@ -32,8 +31,9 @@ export async function testDualLayerArchitecture() {
     details: [],
   };
 
+  let db = null;
   try {
-    const db = await getDatabase(TEST_DB_PATH);
+    db = await getDatabase(":memory:");
 
     // 1. Setup Layer 1: Persistent Personal Facts (Notebook Store)
     console.log("\n  1. Testing Layer 1: Persistent Personal Facts (Notebook Store)...");
@@ -104,9 +104,9 @@ It supports Full-Text Search FTS5 and Write-Ahead Logging WAL mode.
     // 3. Test Architectural Isolation
     console.log("\n  3. Testing Architectural Isolation between Notebook & RAG...");
     
-    const docRow = await db.prepare("SELECT COUNT(*) as cnt FROM documents").get();
-    const docsInDb = docRow ? docRow.cnt : 0;
-    assert.strictEqual(docsInDb, 2, "SQLite DB should contain exactly 2 ingested documents, 0 notebook facts");
+    const docRow = await db.get("SELECT COUNT(*) as cnt FROM documents");
+    const docsInDb = docRow ? Number(docRow.cnt) : 0;
+    assert.strictEqual(docsInDb, 2, "PostgreSQL DB should contain exactly 2 ingested documents, 0 notebook facts");
 
     const emptyRagResults = await hybridQuery({
       query: "NonExistentTopicForSearch12345",
@@ -120,12 +120,16 @@ It supports Full-Text Search FTS5 and Write-Ahead Logging WAL mode.
     results.isolationPassed = true;
     results.details.push("Isolation: 100% separation verified.");
 
-    db.close();
+    await db.close();
+    db = null;
     return results;
   } catch (err) {
     console.error("  [FAIL] Dual-Layer Test Failed:", err);
     throw err;
   } finally {
+    if (db) {
+      try { await db.close(); } catch {}
+    }
     if (existsSync(TEST_DIR)) {
       try {
         rmSync(TEST_DIR, { recursive: true, force: true });

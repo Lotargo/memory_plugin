@@ -49,9 +49,9 @@ try {
   for (const key of ['global', a, b]) await memory.writeMemory(key, [line]);
   const doc = await ingestDocument({ path: 'evidence.md', content: '# Evidence\n\nSupporting saved source.',
     title: 'TUI evidence', projectScope: a, generateEmbeddings: false });
-  const db = await getDatabase(), sql = db.localDb;
-  sql.prepare('INSERT INTO knowledge_links (id,fact_key,fact_text,doc_id,relation_type,created_at) VALUES (?,?,?,?,?,?)')
-    .run('legacy-link', a, 'Scoped original body', doc.docId, 'SUPPORTS', Date.now());
+  const db = await getDatabase(), sql = db;
+  await sql.run('INSERT INTO knowledge_links (id,fact_key,fact_text,doc_id,relation_type,created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+    ['legacy-link', a, 'Scoped original body', doc.docId, 'SUPPORTS', Date.now()]);
 
   // Unmigrated links must not be edited/deleted outside the shared guard.
   let output = await run(a, ['id:same', 'update', 'back'], ['', 'Legacy unsafe edit']);
@@ -60,7 +60,7 @@ try {
   assert.deepEqual(await memory.readMemory(a), [line]);
   output = await run(a, ['id:same', 'delete', 'back'], ['yes', 'yes']);
   assert.match(output.text, /\[UNSUPPORTED\]/);
-  assert.equal(sql.prepare('SELECT fact_text FROM knowledge_links').get().fact_text, 'Scoped original body');
+  assert.equal((await sql.get('SELECT fact_text FROM knowledge_links')).fact_text, 'Scoped original body');
   await run(a, ['id:same', 'unprotect', 'back']);
   assert.equal((await readNotebook({ key: a })).records[0].meta.keep, undefined);
   await run(a, ['id:same', 'protect', 'back']);
@@ -75,9 +75,12 @@ try {
   }
   await changeLink('SUPPORTS');
   // An audit trigger catches duplicated link writes, even if the final text matches.
-  sql.exec(`CREATE TABLE tui_link_audit (id TEXT);
+  await sql.exec(`CREATE TABLE IF NOT EXISTS tui_link_audit (id TEXT);
+    CREATE OR REPLACE FUNCTION tui_link_audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO tui_link_audit(id) VALUES (NEW.id); RETURN NEW; END; $$;
+    DROP TRIGGER IF EXISTS tui_link_audit_trigger ON knowledge_links;
     CREATE TRIGGER tui_link_audit_trigger AFTER UPDATE OF fact_text ON knowledge_links
-    BEGIN INSERT INTO tui_link_audit VALUES (NEW.id); END;`);
+    FOR EACH ROW EXECUTE FUNCTION tui_link_audit_fn();`);
   output = await run(a, ['id:same', 'update', 'back'], ['Edited title', 'Edited scoped body']);
   assert.match(output.text, /\[OK\]/);
   const edited = (await readNotebook({ key: a })).records[0];
@@ -86,8 +89,8 @@ try {
   assert.equal(edited.meta.keep, '1'); assert.equal(edited.meta.ttl, '90d');
   assert.equal(edited.meta.tags, 'test'); assert.equal(edited.meta.inject, 'always');
   assert.equal(edited.links[0].status, 'valid');
-  assert.equal(sql.prepare('SELECT fact_text FROM knowledge_links WHERE id=?').get('legacy-link').fact_text, edited.body);
-  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM tui_link_audit').get().n, 1, 'one shared link write');
+  assert.equal((await sql.get('SELECT fact_text FROM knowledge_links WHERE id = $1', ['legacy-link'])).fact_text, edited.body);
+  assert.equal((await sql.get('SELECT COUNT(*) AS n FROM tui_link_audit')).n, 1, 'one shared link write');
   for (const key of ['global', b]) assert.deepEqual(await memory.readMemory(key), [line], 'same IDs in other stores untouched');
   assert.match(await core.getFactById({ scope: 'project', project: a, id: 'same' }), /Edited scoped body/);
   app = await startDashboard();
@@ -99,7 +102,7 @@ try {
 
   await run(a, ['id:same', 'unprotect', 'back']);
   await run(a, ['id:same', 'protect', 'back']);
-  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM tui_link_audit').get().n, 1, 'metadata edits do not rewrite source links');
+  assert.equal((await sql.get('SELECT COUNT(*) AS n FROM tui_link_audit')).n, 1, 'metadata edits do not rewrite source links');
   output = await run(a, ['id:same', 'delete', 'back'], ['']);
   assert.equal(output.prompts.length, 1); assert.doesNotMatch(output.text, /\[OK\]/);
   output = await run(a, ['id:same', 'delete', 'back'], ['yes', 'no']);
@@ -135,14 +138,16 @@ try {
   assert.deepEqual(await memory.readMemory(a), beforeLinkChange);
 
   // A SQL failure must roll back the linked write and cannot become OK.
-  sql.exec(`CREATE TRIGGER tui_fail_link BEFORE UPDATE OF fact_text ON knowledge_links
-    BEGIN SELECT RAISE(ABORT, 'TUI injected link failure'); END;`);
+  await sql.exec(`CREATE OR REPLACE FUNCTION tui_fail_link_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'TUI injected link failure'; END; $$;
+    CREATE TRIGGER tui_fail_link BEFORE UPDATE OF fact_text ON knowledge_links
+    FOR EACH ROW EXECUTE FUNCTION tui_fail_link_fn();`);
   const beforeFailure = await readNotebook({ key: a });
   output = await run(a, ['id:same', 'update', 'back'], ['', 'Fail this linked write']);
   assert.match(output.text, /TUI injected link failure/); assert.doesNotMatch(output.text, /\[OK\]/);
   assert.equal((await readNotebook({ key: a })).version, beforeFailure.version);
   assert.equal(existsSync(join(memory.MEMORY_DIR, '.knowledge-journal.json')), false);
-  sql.exec('DROP TRIGGER tui_fail_link');
+  await sql.exec('DROP TRIGGER IF EXISTS tui_fail_link ON knowledge_links; DROP FUNCTION IF EXISTS tui_fail_link_fn();');
 
   // ID-less legacy rows must not shift the editor onto a neighbour.
   const legacy = 'legacy-tui';
@@ -180,13 +185,17 @@ try {
   output = await run(a, ['id:same', 'delete'], ['yes', 'yes']);
   assert.match(output.text, /\[OK\]/);
   assert.equal((await readNotebook({ key: a })).records.length, 0);
-  assert.equal(sql.prepare('SELECT id FROM knowledge_links WHERE id=?').get('legacy-link'), undefined);
-  assert.ok(sql.prepare('SELECT id FROM documents WHERE id=?').get(doc.docId), 'deletion retains the source document');
+  assert.equal(await sql.get('SELECT id FROM knowledge_links WHERE id = $1', ['legacy-link']), undefined);
+  assert.ok(await sql.get('SELECT id FROM documents WHERE id = $1', [doc.docId]), 'deletion retains the source document');
   assert.deepEqual(await memory.readMemory(b), [line]);
   assert.equal(db.cloudClient, null);
   console.log('PASS TUI Notebook: shared CRUD/metadata, scoped IDs, source links, confirmations, MCP/HTTP readback, stale record/link/legacy conflicts, SQL rollback and actual persona partial failure.');
 } finally {
   if (app) await app.close();
-  closeDatabase();
+  await closeDatabase();
+  if (!process.env.MEMORY_PG_TEST_URL) {
+    const { stopPgRuntime } = await import('../../mcp-server/db/pg_runtime.js');
+    await stopPgRuntime({ memoryDir: process.env.MEMORY_DIR }).catch(() => {});
+  }
   rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -19,6 +19,10 @@ export async function handleDirectCommands(cliArgs) {
     const { handleDiagnosticsCommand } = await import('./diagnostics_commands.js');
     await handleDiagnosticsCommand(cliArgs.slice(1)); return true;
   }
+  if (cliArgs[0] === 'pg') {
+    const { handlePgCommand } = await import('./pg_commands.js');
+    await handlePgCommand(cliArgs.slice(1)); return true;
+  }
   if (cliArgs[0] === 'rag-maintenance') {
     const { handleRagMaintenanceCommand } = await import('./rag_maintenance_commands.js');
     await handleRagMaintenanceCommand(cliArgs.slice(1)); return true;

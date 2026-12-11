@@ -14,6 +14,7 @@ import { filterNotebookRecords, historicalRecord } from './notebook_filters.js';
 import { createPersonaPreview } from './persona.js';
 import { createDirectiveTransfer } from './directive_transfer.js';
 import { createProjectPicker } from './project_picker.js';
+import { createKnowledgeReview } from './knowledge_review.js';
 const $ = id => document.getElementById(id);
 // Programmatic heading focus still announces navigation, while pointer clicks
 // never draw a selection-like rectangle around the entire content block.
@@ -25,7 +26,7 @@ const fragment = location.hash.slice(1);
 const connectionToken = /^[a-f0-9]{64}$/.test(fragment) ? fragment : '';
 history.replaceState(null, '', location.pathname);
 const names = { notebook: t('m1'), persona: t('m2'), archive: t('m3'), knowledge: t('m4') };
-const reasons = { expired: t('m5'), superseded: t('m6'), disabled: t('m7'), invalid: t('m8') };
+const reasons = { expired: t('m5'), superseded: t('m6'), retracted: t('reviewRetracted'), disabled: t('m7'), invalid: t('m8') };
 const fields = ['title', 'body', 'kind', 'ttl', 'tags', 'keep', 'disabled'];
 const fieldNames = { title: t('m9'), body: t('m10'), kind: t('m11'), ttl: t('m12'), tags: t('m13'), keep: t('m14'), disabled: t('m15') };
 const focusBeforeDialog = new WeakMap();
@@ -82,6 +83,15 @@ async function api(path, body) {
   if (!response.ok) throw Object.assign(new Error(result.error), { code: result.code, status: response.status });
   return result;
 }
+const knowledgeReview = createKnowledgeReview({ api, node, openDialog, errorText,
+  onSaved: async (target, receipt) => {
+    await loadTarget(target.scopeKey, receipt.replacementId ? `id:${receipt.replacementId}` : target.factRef);
+    notice(t(receipt.status === 'partial' ? 'reviewSavedPartial' : 'reviewSaved', receipt.operationId), receipt.status === 'partial');
+    const review = $('reviewKnowledge');
+    if (!review.hidden && !review.disabled && review.getClientRects().length) review.focus();
+    else $('search').focus();
+  },
+});
 const linkEditor = createLinkEditor({ api, node, notice, scopeKey: () => $('target').value, onSaved: async () => {
   if (state.view === 'knowledge') await knowledge.refreshLinks();
   else await loadTarget($('target').value, state.selectedRef);
@@ -297,7 +307,9 @@ function renderReader() {
     $('recordSources').append(item);
   }
   $('edit').disabled = !!record.invalid || state.busy || readOnly(); $('delete').disabled = !!record.invalid || state.busy || readOnly();
-  $('supersede').disabled = !!record.invalid || record.reasons.includes('superseded') || state.busy || readOnly();
+  $('supersede').disabled = !!record.invalid || record.reasons.some(reason => ['superseded', 'retracted'].includes(reason)) || state.busy || readOnly();
+  $('reviewKnowledge').hidden = state.allStores || !record.id;
+  $('reviewKnowledge').disabled = !!record.invalid || state.busy || state.loading || readOnly();
   $('transferDirective').hidden = record.kind !== 'directive';
   $('transferDirective').disabled = !!record.invalid || state.busy || state.loading || readOnly();
   $('recordAddLink').disabled = !!record.invalid || state.busy || readOnly();
@@ -306,6 +318,10 @@ function renderReader() {
   setText($('edit'), readOnly() ? t('m40') : '', 'title');
 }
 $('recordAddLink').addEventListener('click', () => { if (selected()) linkEditor.open({ factRef: selected().ref }); });
+$('reviewKnowledge').addEventListener('click', () => {
+  const record = selected();
+  if (record?.id && scope()?.key) void knowledgeReview.open({ scopeKey: scope().key, factRef: record.ref });
+});
 function render() { renderNavigation(); renderList(); renderReader(); }
 async function loadTarget(key, keepRef = null) {
   knowledge.deactivate();

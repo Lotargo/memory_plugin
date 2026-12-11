@@ -25,7 +25,7 @@ const { knowledgeLinksTool } = await import('../../mcp-server/tools/core/knowled
 let app, custom;
 const nativeFetch = globalThis.fetch;
 try {
-  const f = await createKnowledgeFixture(), db = f.db, sql = db.localDb;
+  const f = await createKnowledgeFixture(), db = f.db, sql = db;
   let networkCalls = 0;
   globalThis.fetch = async () => { networkCalls++; throw new Error('Network forbidden in engine tests'); };
   const prefix = 'Same thirty character prefix!!';
@@ -33,9 +33,9 @@ try {
   entries.push(`- [2026-10-03 10:00] **First** — ${prefix} first <!-- id:first, kind:fact -->`,
     `- [2026-10-03 10:00] **Second** — ${prefix} second <!-- id:second, kind:fact -->`);
   await memory.writeMemory(f.a, entries);
-  sql.prepare('INSERT INTO graph_edges VALUES (?,?,?,?,?)').run(f.shared, 'manual-target', 'CONTAINS', '{}', 1);
+  await sql.run('INSERT INTO graph_edges(source_id,target_id,relation_type,metadata_json,created_at) VALUES ($1,$2,$3,$4,$5)', [f.shared, 'manual-target', 'CONTAINS', '{}', 1]);
   const original = readFileSync(memory.storeFilePath(f.a), 'utf8');
-  const legacyFull = captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig()); assert.equal(legacyFull.version, 1);
+  const legacyFull = await captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig()); assert.equal(legacyFull.version, 1);
   assert.equal((await manageKnowledgeLinks({ action: 'migration-status' })).schema, 1);
   await assert.rejects(manageKnowledgeLinks({ action: 'preview', scopeKey: f.a, operation: 'create', fields: {} }), error => error.code === 'MIGRATION_REQUIRED');
   await assert.rejects(migrateKnowledge({ afterCommit() { throw new Error('Simulated process interruption after SQL commit'); } }), /Simulated/);
@@ -46,8 +46,8 @@ try {
   assert.ok(notebook.records.every(record => record.id));
   const report = await migrateKnowledge(); // idempotent reconciliation
   assert.ok(existsSync(report.backup)); assert.ok(existsSync(report.backup + '.report.json'));
-  assert.equal(sql.prepare("SELECT fact_id FROM knowledge_links WHERE id='link-a'").get().fact_id, 'same');
-  assert.equal(sql.prepare("SELECT fact_id FROM knowledge_links WHERE id='link-ambiguous'").get().fact_id, null);
+  assert.equal((await sql.get("SELECT fact_id FROM knowledge_links WHERE id='link-a'")).fact_id, 'same');
+  assert.equal((await sql.get("SELECT fact_id FROM knowledge_links WHERE id='link-ambiguous'")).fact_id, null);
   assert.equal((await inspectKnowledge({ action: 'links', scopeKey: f.a, docId: f.shared })).items.find(link => link.linkId === 'link-ambiguous').status, 'needs_review');
   async function link(operation, fields, linkId) {
     const input = { operation, scopeKey: f.a, fields, linkId };
@@ -60,7 +60,7 @@ try {
   assert.equal((await getLinksForFact(f.a, `${prefix} first`)).length, 1);
   assert.equal((await getLinksForFact(f.a, `${prefix} second`)).length, 1);
   assert.equal((await getLinksForFact(f.b, `${prefix} first`)).length, 0);
-  assert.ok(sql.prepare("SELECT * FROM graph_edges WHERE relation_type='CONTAINS' AND target_id='manual-target'").get());
+  assert.ok(await sql.get("SELECT * FROM graph_edges WHERE relation_type='CONTAINS' AND target_id='manual-target'"));
   await assert.rejects(manageKnowledgeLinks({ action: 'preview', operation: 'delete', scopeKey: f.b, linkId: first.linkId }), error => error.code === 'NOT_FOUND');
   await assert.rejects(link('create', { ...fields('id:first'), docId: f.privateB }), error => error.code === 'NOT_FOUND');
   await assert.rejects(link('create', { ...fields('id:first'), relationType: 'CONTAINS' }), error => error.code === 'INVALID');
@@ -68,20 +68,20 @@ try {
   notebook = await readNotebook({ key: f.a });
   const duplicate = await link('create', fields('id:first'));
   await assert.rejects(mutateNotebook({ key: f.a, expectedVersion: notebook.version, action: 'update', ref: 'id:first', fields: { body: 'Must not overwrite' } }), error => error.code === 'CONFLICT');
-  const projection = sql.prepare("SELECT metadata_json FROM graph_edges WHERE relation_type='SUPPORTS' AND source_id LIKE '%:id:first'").get();
+  const projection = await sql.get("SELECT metadata_json FROM graph_edges WHERE relation_type='SUPPORTS' AND source_id LIKE '%:id:first'");
   assert.equal(JSON.parse(projection.metadata_json).linkIds.length, 2);
   await link('delete', undefined, duplicate.linkId);
-  assert.ok(sql.prepare('SELECT id FROM knowledge_links WHERE id=?').get(first.linkId));
+  assert.ok(await sql.get('SELECT id FROM knowledge_links WHERE id = $1', [first.linkId]));
   notebook = await readNotebook({ key: f.a });
   await mutateNotebook({ key: f.a, expectedVersion: notebook.version, action: 'update', ref: 'id:first', fields: { body: 'Edited independently' } });
-  assert.equal(sql.prepare('SELECT fact_id,fact_text FROM knowledge_links WHERE id=?').get(first.linkId).fact_id, 'first');
-  assert.equal(sql.prepare('SELECT fact_text FROM knowledge_links WHERE id=?').get(first.linkId).fact_text, 'Edited independently');
+  assert.equal((await sql.get('SELECT fact_id,fact_text FROM knowledge_links WHERE id = $1', [first.linkId])).fact_id, 'first');
+  assert.equal((await sql.get('SELECT fact_text FROM knowledge_links WHERE id = $1', [first.linkId])).fact_text, 'Edited independently');
   await assert.rejects(manageKnowledgeLinks({ action: 'apply', scopeKey: f.a, operation: 'update', linkId: first.linkId, fields: fields('id:first'), previewToken: stale.previewToken }), error => error.code === 'CONFLICT');
   assert.equal((await getLinksForFact(f.a, `${prefix} second`)).length, 1);
   const saved = await memory.readMemory(f.a), firstIndex = saved.findIndex(line => factMeta(line).id === 'first');
   saved[firstIndex] = saved[firstIndex].replace('Edited independently', 'Recovered edit');
   await assert.rejects(withSnapshotLock(memory.MEMORY_DIR, () => persistNotebookKnowledge(f.a, memory.buildMemoryContent(f.a, saved), { afterCommit() { throw new Error('Interrupted edit'); } })), /Interrupted edit/);
-  assert.equal(sql.prepare('SELECT fact_text FROM knowledge_links WHERE id=?').get(first.linkId).fact_text, 'Recovered edit');
+  assert.equal((await sql.get('SELECT fact_text FROM knowledge_links WHERE id = $1', [first.linkId])).fact_text, 'Recovered edit');
   assert.equal((await readNotebook({ key: f.a })).records.find(record => record.id === 'first').body, 'Recovered edit');
   // Actual process exit leaves its OS-owned lock and committed journal behind.
   // The next reader must recognize a dead process and recover from disk/WAL.
@@ -105,22 +105,22 @@ try {
   writeFileSync(memory.storeFilePath(f.a), beforeExternal); // simulate reviewing and resolving the external conflict
   assert.equal((await readNotebook({ key: f.a })).records.find(record => record.id === 'first').body, 'Recovered second edit');
   const beforeRollback = readFileSync(memory.storeFilePath(f.a), 'utf8');
-  await assert.rejects(withSnapshotLock(memory.MEMORY_DIR, () => commitKnowledge(memory.MEMORY_DIR, db, [{ file: memory.memoryFileName(f.a), content: 'should not publish' }], transaction => {
-    transaction.prepare('DELETE FROM knowledge_links WHERE id=?').run(second.linkId); throw new Error('Before commit');
+  await assert.rejects(withSnapshotLock(memory.MEMORY_DIR, () => commitKnowledge(memory.MEMORY_DIR, db, [{ file: memory.memoryFileName(f.a), content: 'should not publish' }], async transaction => {
+    await transaction.run('DELETE FROM knowledge_links WHERE id = $1', [second.linkId]); throw new Error('Before commit');
   })), /Before commit/);
   assert.equal(readFileSync(memory.storeFilePath(f.a), 'utf8'), beforeRollback);
-  assert.ok(sql.prepare('SELECT id FROM knowledge_links WHERE id=?').get(second.linkId));
+  assert.ok(await sql.get('SELECT id FROM knowledge_links WHERE id = $1', [second.linkId]));
   await link('update', { ...fields('id:first'), relationType: 'CONTRADICTS' }, first.linkId);
   const { manageKnowledgeContent }=await import('../../mcp-server/services/knowledge_content_service.js');
   const editor=await manageKnowledgeContent({action:'read',scopeKey:f.a,docId:f.shared});
   const refresh=await manageKnowledgeContent({action:'prepare',scopeKey:f.a,docId:f.shared,operation:'refresh-source',expectedVersion:editor.version,fields:{title:'Updated shared',content:'# Shared\n\nChanged source.\n',indexMode:'lexical'}});
   await manageKnowledgeContent({action:'apply',scopeKey:f.a,operationId:refresh.operationId,previewToken:refresh.preview.previewToken,confirmShared:true});
   assert.equal((await manageKnowledgeLinks({ action: 'list', scopeKey: f.a, factRef: 'id:first' })).items[0].status, 'needs_review');
-  const snapshot = captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig()); assert.equal(snapshot.version, 2);
+  const snapshot = await captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig()); assert.equal(snapshot.version, 2);
   const zipped = await packPayload(snapshot), unpacked = await unpackPayload(zipped, sha256(zipped), stateHash(snapshot));
   assert.equal(stateHash(unpacked), stateHash(snapshot));
-  replaceLocal(unpacked, db, memory.MEMORY_DIR, BLOBS_DIR, 'k2-test', null, getConfig());
-  assert.equal(stateHash(captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig())), stateHash(snapshot));
+  await replaceLocal(unpacked, db, memory.MEMORY_DIR, BLOBS_DIR, 'k2-test', null, getConfig());
+  assert.equal(stateHash(await captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig())), stateHash(snapshot));
   const restoreFile = join(root, 'full-restore.json'); writeFileSync(restoreFile, JSON.stringify(snapshot));
   const beforeRestore = await memory.readMemory(f.a);
   const altered = beforeRestore.map(line => line.replace('Recovered second edit', 'Before interrupted restore'));
@@ -137,16 +137,16 @@ try {
   assert.throws(() => execFileSync(process.execPath, ['--input-type=module', '-e', restoreScript], { env: process.env, stdio: 'pipe' }), error => error.status === 29);
   assert.equal((await readNotebook({ key: f.a })).records.find(record => record.id === 'first').body, 'Recovered second edit');
   assert.equal((await memory.readMemory('global')).length, 1);
-  assert.equal(stateHash(captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig())), stateHash(snapshot));
+  assert.equal(stateHash(await captureLocal(db, memory.MEMORY_DIR, BLOBS_DIR, getConfig())), stateHash(snapshot));
   const exported = await exportSnapshot({ outputPath: join(root, 'rag-v4.json') }); assert.equal(exported.snapshot.version, 4);
   custom = await getDatabase(join(root, 'restored.db'));
   await importSnapshot({ customDb: custom, customBlobDir: join(root, 'restored-blobs'), snapshotPathOrData: exported.snapshot });
-  assert.deepEqual(custom.localDb.prepare('SELECT fact_id,revision,status,source_revision FROM knowledge_links ORDER BY id').all(), sql.prepare('SELECT fact_id,revision,status,source_revision FROM knowledge_links ORDER BY id').all());
+  assert.deepEqual(await custom.all('SELECT fact_id,revision,status,source_revision FROM knowledge_links ORDER BY id'), await sql.all('SELECT fact_id,revision,status,source_revision FROM knowledge_links ORDER BY id'));
   const legacyRag = { ...exported.snapshot, version: 3,
     documents: exported.snapshot.documents.map(({ revision, content_revision, index_revision, ...row }) => row),
     knowledge_links: exported.snapshot.knowledge_links.map(({ fact_id, revision, status, source_revision, ...row }) => row) };
   await importSnapshot({ customDb: custom, customBlobDir: join(root, 'restored-blobs'), snapshotPathOrData: legacyRag });
-  assert.ok(custom.localDb.prepare('SELECT fact_id,status FROM knowledge_links').all().every(row => row.fact_id === null && row.status === 'needs_review'));
+  assert.ok((await custom.all('SELECT fact_id,status FROM knowledge_links')).every(row => row.fact_id === null && row.status === 'needs_review'));
   const invalid = await knowledgeLinksTool({ action: 'preview', scopeKey: f.a, operation: 'create', fieldsJson: '{broken' }); assert.equal(invalid.isError, true);
   const cli = (...args) => JSON.parse(execFileSync(process.execPath, ['mcp-server/cli_boot.js', 'knowledge', ...args], { encoding: 'utf8', env: process.env }));
   assert.equal(cli('link', 'migration-status').schema, 2);
@@ -185,15 +185,15 @@ try {
   const response = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(request) }); assert.equal(response.status, 200);
   const preview = await response.json();
   assert.equal((await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ ...request, action: 'apply', previewToken: preview.previewToken }) })).status, 200);
-  assert.ok(sql.prepare('SELECT id FROM knowledge_links WHERE id=?').get(second.linkId));
+  assert.ok(await sql.get('SELECT id FROM knowledge_links WHERE id = $1', [second.linkId]));
   notebook = await readNotebook({ key: f.a });
   await mutateNotebook({ key: f.a, action: 'delete', ref: 'id:second', expectedVersion: notebook.version, confirmDelete: true });
-  assert.ok(!sql.prepare('SELECT id FROM knowledge_links WHERE id=?').get(second.linkId));
+  assert.ok(!(await sql.get('SELECT id FROM knowledge_links WHERE id = $1', [second.linkId])));
   const legacyZip = await packPayload(legacyFull), oldPayload = await unpackPayload(legacyZip, sha256(legacyZip), stateHash(legacyFull));
-  replaceLocal(oldPayload, db, memory.MEMORY_DIR, BLOBS_DIR, 'k2-old-format-test', null, getConfig());
-  assert.ok(sql.prepare('SELECT fact_id,status,source_revision FROM knowledge_links').all().every(row => row.fact_id === null && row.status === 'needs_review' && row.source_revision === null));
+  await replaceLocal(oldPayload, db, memory.MEMORY_DIR, BLOBS_DIR, 'k2-old-format-test', null, getConfig());
+  assert.ok((await sql.all('SELECT fact_id,status,source_revision FROM knowledge_links')).every(row => row.fact_id === null && row.status === 'needs_review' && row.source_revision === null));
   await migrateKnowledge();
-  assert.equal(sql.prepare("SELECT fact_id FROM knowledge_links WHERE id='link-a'").get().fact_id, 'same');
+  assert.equal((await sql.get("SELECT fact_id FROM knowledge_links WHERE id='link-a'")).fact_id, 'same');
   for (const asset of ['/content.js', '/links.js', '/vendor/marked/marked.esm.js', '/vendor/dompurify/purify.es.mjs', '/vendor/katex/katex.mjs', '/vendor/katex/katex.min.css', '/vendor/mermaid/mermaid.esm.min.mjs']) assert.equal((await fetch(app.origin + asset)).status, 200, asset);
   assert.equal((await fetch(app.origin + '/vendor/marked/package.json')).status, 404);
   assert.equal((await fetch(app.origin + '/vendor/marked/%2e%2e%5cpackage.json')).status, 404);
@@ -201,6 +201,7 @@ try {
   console.log('Knowledge K2 PASS: migration backup/report, stable IDs/prefixes, exact links, stale previews, isolation, source revision invalidation, process-exit edit/restore recovery, fail-closed external conflict, rollback, ZIP v2/RAG v4 and old formats, CLI/MCP/OpenCode/HTTP/vendor protections, zero network calls.');
 } finally {
   globalThis.fetch = nativeFetch;
-  if (app) await app.close(); if (custom) custom.localDb.close(); closeDatabase();
+  if (app) await app.close(); if (custom) await custom.close(); await closeDatabase();
+  if (!process.env.MEMORY_PG_TEST_URL) { const { stopPgRuntime } = await import('../../mcp-server/db/pg_runtime.js'); await stopPgRuntime({ memoryDir: process.env.MEMORY_DIR }).catch(() => {}); }
   rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 }

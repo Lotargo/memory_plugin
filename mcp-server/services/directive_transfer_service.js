@@ -34,24 +34,27 @@ function validate(input) {
   }
 }
 
-function dependencies(sql, sourceKey, id, text) {
+async function dependencies(dbOrTx, sourceKey, id, text) {
   // Include unresolved links that might address the same assertion. Never
   // guess their ownership from a matching body or migrate on a preview.
-  const links = sql.prepare('SELECT * FROM knowledge_links WHERE fact_key=? ORDER BY id').all(sourceKey)
+  const links = (await dbOrTx.all('SELECT * FROM knowledge_links WHERE fact_key = $1 ORDER BY id', [sourceKey]))
     .filter(link => id && link.fact_id === id || !link.fact_id && [text.body, text.full].includes(link.fact_text));
-  const documents = [...new Set(links.map(link => link.doc_id))].map(docId => ({
-    docId,
-    doc: sql.prepare('SELECT * FROM documents WHERE id=?').get(docId) || null,
-    scopes: sql.prepare('SELECT * FROM document_scopes WHERE doc_id=? ORDER BY scope_key').all(docId),
-  }));
+  const documents = [];
+  for (const docId of [...new Set(links.map(link => link.doc_id))]) {
+    documents.push({
+      docId,
+      doc: (await dbOrTx.get('SELECT * FROM documents WHERE id = $1', [docId])) || null,
+      scopes: await dbOrTx.all('SELECT * FROM document_scopes WHERE doc_id = $1 ORDER BY scope_key', [docId]),
+    });
+  }
   // All graph edges are included in the approval stamp: changing independent
   // edges during review cannot bypass the manual-edge guard at publication.
-  const edges = sql.prepare('SELECT * FROM graph_edges ORDER BY source_id,target_id,relation_type').all();
+  const edges = await dbOrTx.all('SELECT * FROM graph_edges ORDER BY source_id, target_id, relation_type');
   return { links, documents, edges };
 }
 
 async function prepare(db, input) {
-  if (!hasKnowledgeSchema(db)) fail('MIGRATION_REQUIRED', 'Prepare knowledge links before transferring directives. No migration is performed by preview.');
+  if (!(await hasKnowledgeSchema(db))) fail('MIGRATION_REQUIRED', 'Prepare knowledge links before transferring directives. No migration is performed by preview.');
   const source = await readNotebook({ key: input.sourceKey }), target = await readNotebook({ key: input.targetKey });
   if (source.readOnly || target.readOnly) fail('UNSUPPORTED', 'Choose two writable Notebook stores; knowledge-only scopes require Git registration.');
   if (source.version !== input.expectedSourceVersion || target.version !== input.expectedTargetVersion) fail('CONFLICT', 'Source or target Notebook/links changed. Reload and review both stores.');
@@ -73,7 +76,7 @@ async function prepare(db, input) {
     do { targetId = `f_${hash([input.sourceKey, input.targetKey, input.ref, source.version, target.version, attempt++]).slice(0, 32)}`; } while (idSet.has(targetId));
   }
   if (targetEntries.some(other => ['supersedes', 'supersededBy'].some(field => factMeta(other)[field] === targetId))) conflicts.push({ reason: 'target-history-reference' });
-  const sql = db.localDb, deps = dependencies(sql, input.sourceKey, meta.id, { body: factBody(line), full: parseFactEntry(line).text });
+  const deps = await dependencies(db, input.sourceKey, meta.id, { body: factBody(line), full: parseFactEntry(line).text });
   if (deps.links.some(link => !link.fact_id)) conflicts.push({ reason: 'unresolved-source-links' });
   const sources = deps.documents.map(({ docId, doc, scopes }) => {
     const sourceVisible = scopes.some(scope => [GLOBAL_KEY, input.sourceKey].includes(scope.scope_key));
@@ -102,8 +105,9 @@ async function prepare(db, input) {
   });
   if (legacyEdges.length !== ownedLegacyEdges.length) conflicts.push({ reason: 'independent-legacy-graph-edges' });
   const sourceContent = fileContent(input.sourceKey), targetContent = fileContent(input.targetKey), movedLine = withMeta(line, { id: targetId });
+  const { historyEpoch } = await import('../storage/knowledge_history.js');
   const previewToken = hash([input.sourceKey, input.targetKey, input.ref, source.version, target.version,
-    sourceContent, targetContent, input.shareSources === true, targetId, deps, getConfig().mode]);
+    sourceContent, targetContent, input.shareSources === true, targetId, deps, getConfig().mode, await historyEpoch(db)]);
   return { sourceContent, targetContent, deps, ownedLegacyEdges, movedLine,
     sourceEntries: sourceEntries.filter((_, i) => i !== index), targetEntries: [...targetEntries, movedLine],
     preview: { source: { key: input.sourceKey, name: source.target.name, ref: input.ref, version: source.version },
@@ -131,21 +135,40 @@ export async function directiveTransferRequest(input, { afterCommit } = {}) {
     if (!preview.canApply) fail('CONFLICT', 'Resolve the conflicts shown in the transfer preview.');
     if (preview.sources.some(source => source.addScope) && input.confirmShare !== true) fail('CONFIRMATION', 'Separately confirm opening the listed sources to the target scope.');
     const { captureLocal } = await import('../admin/full_snapshot.js');
-    const payload = captureLocal(db, MEMORY_DIR, BLOBS_DIR, getConfig());
+    const payload = await captureLocal(db, MEMORY_DIR, BLOBS_DIR, getConfig());
     const backup = await checkpoints.store(payload, checkpoints.state(), { force: true, pinned: true, source: 'directive-before-transfer' });
     await checkpoints.load(backup.id, 'local');
     const current = await prepare(db, input);
     if (current.preview.previewToken !== preview.previewToken) fail('CONFLICT', 'Transfer data changed during backup preparation. Review again.');
     const operationId = await commitKnowledge(MEMORY_DIR, db, [
-      { file: memoryFileName(input.sourceKey), content: buildMemoryContent(input.sourceKey, prepared.sourceEntries) },
-      { file: memoryFileName(input.targetKey), content: buildMemoryContent(input.targetKey, prepared.targetEntries) },
-    ], sql => {
+      {
+        file: memoryFileName(input.sourceKey), scopeKey: input.sourceKey, content: buildMemoryContent(input.sourceKey, prepared.sourceEntries),
+        moves: new Map([[preview.idChange.from, { targetScopeKey: input.targetKey, targetId: preview.idChange.to }]]),
+      },
+      { file: memoryFileName(input.targetKey), scopeKey: input.targetKey, content: buildMemoryContent(input.targetKey, prepared.targetEntries) },
+    ], async (tx) => {
+      const currentDeps = await dependencies(tx, input.sourceKey, preview.idChange.from, { body: preview.directive.body, full: parseFactEntry(prepared.movedLine).text });
       if (fileContent(input.sourceKey) !== prepared.sourceContent || fileContent(input.targetKey) !== prepared.targetContent ||
-        hash(dependencies(sql, input.sourceKey, preview.idChange.from, { body: preview.directive.body, full: parseFactEntry(prepared.movedLine).text })) !== hash(prepared.deps)) fail('CONFLICT', 'Notebook or dependencies changed before publication.');
-      for (const source of preview.sources.filter(source => source.addScope)) sql.prepare('INSERT INTO document_scopes (doc_id,scope_key,created_at) VALUES (?,?,?)').run(source.docId, source.addScope, Date.now());
-      for (const link of prepared.deps.links) sql.prepare('UPDATE knowledge_links SET fact_key=?,fact_id=? WHERE id=? AND fact_key=?').run(input.targetKey, preview.idChange.to, link.id, input.sourceKey);
-      for (const edge of prepared.ownedLegacyEdges) sql.prepare('DELETE FROM graph_edges WHERE source_id=? AND target_id=? AND relation_type=?').run(edge.source_id, edge.target_id, edge.relation_type);
-      rebuildLinkProjections(sql);
+        hash(currentDeps) !== hash(prepared.deps)) fail('CONFLICT', 'Notebook or dependencies changed before publication.');
+      for (const source of preview.sources.filter(source => source.addScope)) {
+        await tx.run(
+          'INSERT INTO document_scopes (doc_id, scope_key, created_at) VALUES ($1, $2, $3) ON CONFLICT (doc_id, scope_key) DO NOTHING',
+          [source.docId, source.addScope, Date.now()]
+        );
+      }
+      for (const link of prepared.deps.links) {
+        await tx.run(
+          'UPDATE knowledge_links SET fact_key = $1, fact_id = $2 WHERE id = $3 AND fact_key = $4',
+          [input.targetKey, preview.idChange.to, link.id, input.sourceKey]
+        );
+      }
+      for (const edge of prepared.ownedLegacyEdges) {
+        await tx.run(
+          'DELETE FROM graph_edges WHERE source_id = $1 AND target_id = $2 AND relation_type = $3',
+          [edge.source_id, edge.target_id, edge.relation_type]
+        );
+      }
+      await rebuildLinkProjections(tx);
     }, { afterCommit });
     let persona = [], status = 'saved';
     if ([input.sourceKey, input.targetKey].includes(GLOBAL_KEY)) {

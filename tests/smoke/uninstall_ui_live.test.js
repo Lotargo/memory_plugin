@@ -31,7 +31,7 @@ try {
         const result=await uninstallRequest({action:'apply',client:'gemini',operation:'uninstall',previewToken:p.previewToken,confirm:true},{afterFile:()=>{throw new Error('fixture fault');}});
         console.log(JSON.stringify(result));
       }
-      if(command==='readback')console.log(JSON.stringify({documents:f.db.localDb.prepare('SELECT count(*) n FROM documents').get().n,
+      if(command==='readback')console.log(JSON.stringify({documents:(await f.db.get('SELECT count(*) n FROM documents')).n,
         registration:!!JSON.parse(fs.readFileSync(paths.geminiSettingsPath)).mcpServers['memory-agent'],
         foreign:JSON.parse(fs.readFileSync(paths.geminiSettingsPath)).mcpServers.foreign.command,
         prompt:fs.readFileSync(paths.geminiPromptPath,'utf8').startsWith('# User instructions'),status:await uninstallRequest({action:'status'})}));
@@ -39,7 +39,7 @@ try {
     });process.once('SIGINT',done);process.once('SIGTERM',done);
   });else console.log('PASS isolated uninstall browser fixture');
 }finally{
-  if(app)await app.close();closeDatabase();
+  if(app)await app.close();await closeDatabase();if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}
   if(dirname(resolve(root))!==resolve(tmpdir())||!root.startsWith(join(tmpdir(),'memory-uninstall-ui-')))throw new Error('Unsafe fixture cleanup target');
   fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
 }

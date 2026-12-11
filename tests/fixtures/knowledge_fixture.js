@@ -5,7 +5,12 @@ export async function createKnowledgeFixture({ richContent = false } = {}) {
   const { writeMemory } = await import('../../mcp-server/memory.js');
   const db = await getDatabase();
   const a = 'git:example.test/knowledge/a', b = 'git:example.test/knowledge/b', ragOnly = 'git:example.test/knowledge/no-checkout';
-  for (const key of [a, b]) await db.prepare('INSERT INTO project_identities (key, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(key, key.endsWith('/a') ? 'Проект A' : 'Проект B', Date.now(), Date.now());
+  for (const key of [a, b]) {
+    await db.run(
+      'INSERT INTO project_identities (key, name, created_at, updated_at) VALUES ($1, $2, $3, $4)',
+      [key, key.endsWith('/a') ? 'Проект A' : 'Проект B', Date.now(), Date.now()]
+    );
+  }
   const fact = '- [2026-10-03 10:00] **Linked fact** — Same private fact text <!-- id:same, kind:fact -->';
   await writeMemory(a, [fact]); await writeMemory(b, [fact]);
   await writeMemory('global', ['- [2026-10-03 10:00] **Global fact** — public fact <!-- id:global, kind:fact -->']);
@@ -17,7 +22,10 @@ export async function createKnowledgeFixture({ richContent = false } = {}) {
   const note = await add('memory://note/fixture-note', 'Решение проекта A', '# Decision\n\nUse explicit scope keys. <img src=x onerror=alert(1)>', a, { source_type: 'note', note_kind: 'decision', tags: ['Design', 'Scope'] });
   const remote = await add('unavailable-original.md', 'Проект без каталога', '# Offline\n\nSaved normalized text stays readable.', ragOnly);
   for (const [id, key, body] of [['link-a', a, 'Same private fact text'], ['link-b', b, 'Same private fact text'], ['link-ambiguous', a, 'ambiguous']]) {
-    await db.prepare('INSERT INTO knowledge_links (id, fact_key, fact_text, doc_id, start_line, end_line, relation_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, key, body, shared.docId, 3, 3, 'SUPPORTS', Date.now());
+    await db.run(
+      'INSERT INTO knowledge_links (id, fact_key, fact_text, doc_id, start_line, end_line, relation_type, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+      [id, key, body, shared.docId, 3, 3, 'SUPPORTS', Date.now()]
+    );
   }
   const { readMemory } = await import('../../mcp-server/memory.js');
   const entries = await readMemory(a);

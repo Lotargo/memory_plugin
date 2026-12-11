@@ -8,7 +8,10 @@ import { getConfig, updateConfig } from "../config/config_manager.js";
 import { resolveCloudSecrets } from "./auth.js";
 import { bustIdentityCache } from "../identity.js";
 import { withSnapshotLock, atomicWrite } from "../storage/snapshot_lock.js";
-import { TABLES, captureLocal, encodeRows, packPayload, unpackPayload, stateHash, sha256, canonical, replaceLocal } from "./full_snapshot.js";
+import { recoverKnowledgeWithDb, journalPath } from "../storage/knowledge_recovery.js";
+import { historyEpoch } from "../storage/knowledge_history.js";
+import { assertHistoryRestoreAllowed } from "../storage/knowledge_history_snapshot.js";
+import { TABLES, TABLES_V2, captureLocal, encodeRows, packPayload, unpackPayload, stateHash, sha256, canonical, replaceLocal } from "./full_snapshot.js";
 import { gunzipSync } from "node:zlib";
 
 const META = "id,created_at,state_hash,checksum,size,pinned,source";
@@ -48,7 +51,7 @@ export class CloudSnapshots {
     const db = this.db || (this.config().legacyCloudRestoreRequired
       ? (this.migrationDb ||= await getMigrationDatabase(path.join(this.memoryDir, "storage", "memory.sqlite")))
       : await getDatabase());
-    if (!db.localDb) throw new Error("Switch to local storage before restoring or uploading local snapshots");
+    if (!db) throw new Error("Switch to local storage before restoring or uploading local snapshots");
     return db;
   }
   async capture() {
@@ -176,6 +179,7 @@ export class CloudSnapshots {
   async restore({ id, location = "local", confirmToken = null } = {}) {
     if (!["only-local", "cloud-snapshots"].includes(this.config().mode)) throw new Error("Restore requires local storage; enable snapshot mode first");
     return this.lock(async () => {
+      await this._recoverLocked();
       const migration = this.config().legacyCloudRestoreRequired;
       if (migration && (this.config().legacyCloudBackupRequired || location !== "local" || id !== this.state().legacyCloudBackupId)) {
         throw new Error("Run memory-cli snapshots enable, then restore its verified cloudBackupId with --location local to complete migration.");
@@ -183,22 +187,33 @@ export class CloudSnapshots {
       const { record, payload } = await this.load(id, location);
       const db = await this.localDb();
       return withSnapshotLock(this.memoryDir, async () => {
-        const current = captureLocal(db, this.memoryDir, this.blobDir, this.config());
-        const token = sha256(canonical({ id, location, checksum: record.checksum, current: stateHash(current) }));
+        const current = await captureLocal(db, this.memoryDir, this.blobDir, this.config());
+        const token = sha256(canonical({ id, location, checksum: record.checksum, current: stateHash(current), epoch: await historyEpoch(db) }));
         const counts = p => ({ notebookStores: p.notebooks.length, documents: p.tables.documents.length,
-          factsLinked: p.tables.knowledge_links.length, chunks: p.tables.micro_chunks.length });
+          factsLinked: p.tables.knowledge_links.length, chunks: p.tables.micro_chunks.length, historyEvents: p.history?.events.length || 0 });
         const preview = { status: "preview", id, location, current: counts(current), replacement: counts(payload), confirmToken: token };
         if (!confirmToken) return preview;
         if (confirmToken !== token) throw new Error("Restore preview is stale; preview again");
+        await assertHistoryRestoreAllowed(db, payload.history, current.history?.meta);
         const state = this.state();
         const backup = await this.store(current, state, { force: true, source: "pre-restore", pinned: true });
         // Filesystem journal repairs Notebook files if the process dies before
-        // SQLite commits. This is also kept on disk if recovery itself fails.
+        // PostgreSQL commits. This is also kept on disk if recovery itself fails.
         const marker = randomUUID();
-        const settings = { ...payload.settings, ...(migration ? { mode: "cloud-snapshots", snapshotSyncMode: "manual",
-          legacyCloudBackupRequired: false, legacyCloudRestoreRequired: false } : {}) };
-        state.restoreJournal = { backupId: backup.id, marker, settings }; this.save(state);
-        replaceLocal(payload, db, this.memoryDir, this.blobDir, marker, stateHash(current), this.config());
+        const safeSettings = {
+          embeddingModel: payload.settings.embeddingModel,
+          vectorDimension: payload.settings.vectorDimension,
+        };
+        const settings = {
+          ...safeSettings,
+          ...(migration
+            ? { mode: "cloud-snapshots", snapshotSyncMode: "manual", legacyCloudBackupRequired: false, legacyCloudRestoreRequired: false }
+            : {}),
+        };
+        state.restoreJournal = { backupId: backup.id, marker, settings, targetNotebooks: payload.notebooks,
+          notebookProtocol: current.version >= 2 || payload.version >= 2 ? 'knowledge-journal' : 'legacy-files' };
+        this.save(state);
+        await replaceLocal(payload, db, this.memoryDir, this.blobDir, marker, stateHash(current), this.config());
         this.saveConfig(settings);
         bustIdentityCache();
         delete state.restoreJournal; state.lastCapturedId = null; state.pendingId = null;
@@ -210,22 +225,51 @@ export class CloudSnapshots {
     });
   }
   async recover() {
-    return this.lock(async () => {
-      const state = this.state();
-      if (!state.restoreJournal) return;
-      const db = await this.localDb();
-      await withSnapshotLock(this.memoryDir, async () => {
-        const marker = db.localDb.prepare("SELECT value FROM sync_state WHERE key='snapshot_restore_id'").get();
-        if (marker?.value === state.restoreJournal.marker) this.saveConfig(state.restoreJournal.settings);
-        else {
-          const { payload } = await this.load(state.restoreJournal.backupId);
-          const keep = new Set(payload.notebooks.map(n => n.file.toLowerCase()));
-          for (const store of payload.notebooks) atomicWrite(path.join(this.memoryDir, store.file), store.content);
-          for (const file of fs.readdirSync(this.memoryDir).filter(f => f.endsWith(".md"))) if (!keep.has(file.toLowerCase())) fs.unlinkSync(path.join(this.memoryDir, file));
+    return this.lock(() => this._recoverLocked());
+  }
+  async _recoverLocked() {
+    const state = this.state();
+    if (!state.restoreJournal) return;
+    const db = await this.localDb();
+    await withSnapshotLock(this.memoryDir, async () => {
+      const rawSchema = String(db?.schema || "public").trim();
+      const qSchema = /^[a-z_][a-z0-9_]{0,62}$/.test(rawSchema) ? `"${rawSchema}"` : '"public"';
+      const marker = await db.withTransaction(async (tx) => {
+        await tx.exec("SET LOCAL lock_timeout = '15000ms'");
+        await tx.advisoryLock("memory_agent:restore");
+        return tx.get(`SELECT value FROM ${qSchema}."sync_state" WHERE key = 'snapshot_restore_id'`);
+      }, { isolation: "READ COMMITTED" }).catch((err) => {
+        if (err?.code === "55P03" || err?.code === "57014") {
+          throw Object.assign(new Error("Previous PostgreSQL restore is still finalizing; retry recovery shortly."), { code: "RECOVERY_REQUIRED" });
         }
-        delete state.restoreJournal; state.lastCapturedId = null; state.lastUploadedHash = null; this.save(state);
-        bustIdentityCache();
+        throw err;
       });
+      if (marker?.value === state.restoreJournal.marker) {
+        if (fs.existsSync(journalPath(this.memoryDir))) {
+          await recoverKnowledgeWithDb(this.memoryDir, db);
+        } else if (state.restoreJournal.notebookProtocol !== 'knowledge-journal' && Array.isArray(state.restoreJournal.targetNotebooks)) {
+          const keep = new Set(state.restoreJournal.targetNotebooks.map(n => n.file.toLowerCase()));
+          for (const store of state.restoreJournal.targetNotebooks) {
+            atomicWrite(path.join(this.memoryDir, store.file), store.content);
+          }
+          for (const file of fs.readdirSync(this.memoryDir).filter(f => f.endsWith(".md"))) {
+            if (!keep.has(file.toLowerCase())) fs.unlinkSync(path.join(this.memoryDir, file));
+          }
+        }
+        const allowedRestoreKeys = ["embeddingModel", "vectorDimension", "mode", "snapshotSyncMode", "legacyCloudBackupRequired", "legacyCloudRestoreRequired"];
+        const rawSettings = state.restoreJournal.settings || {};
+        const safeRestoreSettings = Object.fromEntries(
+          allowedRestoreKeys.filter((k) => rawSettings[k] !== undefined).map((k) => [k, rawSettings[k]])
+        );
+        this.saveConfig(safeRestoreSettings);
+      } else if (!state.restoreJournal.notebookProtocol) {
+        const { payload } = await this.load(state.restoreJournal.backupId);
+        const keep = new Set(payload.notebooks.map(n => n.file.toLowerCase()));
+        for (const store of payload.notebooks) atomicWrite(path.join(this.memoryDir, store.file), store.content);
+        for (const file of fs.readdirSync(this.memoryDir).filter(f => f.endsWith(".md"))) if (!keep.has(file.toLowerCase())) fs.unlinkSync(path.join(this.memoryDir, file));
+      }
+      delete state.restoreJournal; state.lastCapturedId = null; state.lastUploadedHash = null; this.save(state);
+      bustIdentityCache();
     });
   }
   async pin({ id, location = "local", pinned = true }) {
@@ -295,9 +339,48 @@ export class CloudSnapshots {
       if (config.legacyCloudRestoreRequired && !config.legacyCloudBackupRequired) {
         this.saveConfig({ legacyCloudBackupRequired: true }); config = this.config();
       }
-      const local = this.db || await getMigrationDatabase(path.join(this.memoryDir, "storage", "memory.sqlite"));
+      const legacySqlitePath = path.join(this.memoryDir, "storage", "memory.sqlite");
+      const local = this.db || await getMigrationDatabase(legacySqlitePath);
       try {
-        const payload = await withSnapshotLock(this.memoryDir, () => captureLocal(local, this.memoryDir, this.blobDir, config));
+        let payload = null;
+        let legacySqliteBackup = null;
+        if (!this.db && fs.existsSync(legacySqlitePath)) {
+          const existingPgTables = new Set(
+            (await local.all("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")).map((r) => r.tablename)
+          );
+          let totalPgRows = 0;
+          const rawEnableSchema = String(local?.schema || "public").trim();
+          const qEnableSchema = /^[a-z_][a-z0-9_]{0,62}$/.test(rawEnableSchema) ? `"${rawEnableSchema}"` : '"public"';
+          for (const t of [...Object.keys(TABLES_V2), "graph_nodes", "sync_state"]) {
+            if (!existingPgTables.has(t)) continue;
+            const row = await local.get(`SELECT COUNT(*)::int AS n FROM ${qEnableSchema}."${t}"`);
+            totalPgRows += Number(row?.n || 0);
+          }
+          const { inspectLegacySqlite } = await import("../db/sqlite_migrator.js");
+          const legacyInspected = await withSnapshotLock(
+            this.memoryDir,
+            () => inspectLegacySqlite(legacySqlitePath, { memoryDir: this.memoryDir, blobDir: this.blobDir, config }),
+            { recoverJournal: false }
+          );
+          if (totalPgRows === 0) {
+            payload = legacyInspected.payload;
+          } else {
+            const hasLegacyRows = Object.entries(legacyInspected.sourceCounts || {}).some(
+              ([k, v]) => !["notebooks", "blobs"].includes(k) && Number(v) > 0
+            );
+            if (hasLegacyRows) {
+              legacySqliteBackup = await this.store(legacyInspected.payload, state, {
+                force: true,
+                source: "migration-legacy-sqlite",
+                pinned: true,
+              });
+              await this.load(legacySqliteBackup.id, "local");
+            }
+          }
+        }
+        if (!payload) {
+          payload = await withSnapshotLock(this.memoryDir, () => captureLocal(local, this.memoryDir, this.blobDir, config));
+        }
         const backup = await this.store(payload, state, { force: true, source: "migration-local", pinned: true });
         await this.load(backup.id, "local");
         let cloudBackup = null;
@@ -339,15 +422,22 @@ export class CloudSnapshots {
           // reporting a completed download. This never touches working files.
           const validationDb = await getMigrationDatabase(":memory:");
           try {
-            const raw = validationDb.localDb;
-            raw.exec("BEGIN IMMEDIATE");
-            for (const [table, columns] of Object.entries(TABLES)) {
-              const insert = raw.prepare(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
-              for (const row of remote.tables[table]) insert.run(...columns.map(c => c === "vector" ? Buffer.from(row[c], "base64") : row[c]));
+            await validationDb.withDryRunTransaction(async (vtx) => {
+              const vSchema = /^[a-z_][a-z0-9_]{0,62}$/.test(String(vtx?.schema || "public")) ? `"${vtx?.schema || "public"}"` : '"public"';
+              for (const [table, columns] of Object.entries(TABLES)) {
+                const placeholders = columns.map((_, i) => `$${i + 1}`).join(",");
+                const insertSql = `INSERT INTO ${vSchema}."${table}" (${columns.join(",")}) VALUES (${placeholders})`;
+                for (const row of remote.tables[table]) {
+                  await vtx.run(insertSql, columns.map(c => c === "vector" ? Buffer.from(row[c], "base64") : row[c]));
+                }
+              }
+            });
+          } catch (err) {
+            if (err?.code === "23503") {
+              throw new Error("Legacy cloud archive has broken relational references; migration remains pending");
             }
-            if (raw.prepare("PRAGMA foreign_key_check").all().length) throw new Error("Legacy cloud archive has broken relational references; migration remains pending");
-            raw.exec("ROLLBACK");
-          } finally { validationDb.close(); }
+            throw err;
+          } finally { await validationDb.close(); }
         }
         if (config.legacyCloudRestoreRequired) {
           state.legacyCloudLocalBackupId = backup.id; state.legacyCloudBackupId = cloudBackup.id; this.save(state);
@@ -356,11 +446,24 @@ export class CloudSnapshots {
         }
         this.saveConfig({ mode: "cloud-snapshots", snapshotSyncMode: "manual", legacyCloudBackupRequired: false, legacyCloudRestoreRequired: false });
         state.initialized = true; state.lastCapturedId = null; state.nextDueAt = null; this.save(state);
-        return { status: "enabled", localBackupId: backup.id, cloudBackupId: cloudBackup?.id || null, syncMode: "manual" };
-      } finally { if (!this.db) local.localDb?.close(); }
+        return {
+          status: "enabled",
+          localBackupId: backup.id,
+          cloudBackupId: cloudBackup?.id || null,
+          ...(legacySqliteBackup ? { legacySqliteBackupId: legacySqliteBackup.id } : {}),
+          syncMode: "manual",
+        };
+      } finally { if (!this.db && !local.isDefault) await local.close().catch(() => {}); }
     });
   }
-  close() { this.client?.close(); this.client = null; this.schemaReady = false; this.migrationDb?.close(); this.migrationDb = null; }
+  close() {
+    this.client?.close();
+    this.client = null;
+    this.schemaReady = false;
+    const mig = this.migrationDb;
+    this.migrationDb = null;
+    if (mig && !mig.isDefault) return mig.close().catch(() => {});
+  }
 }
 
 let service;

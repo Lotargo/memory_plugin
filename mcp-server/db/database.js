@@ -1,91 +1,59 @@
-import { DatabaseSync } from "node:sqlite";
-import { join, dirname } from "node:path";
-import { mkdirSync } from "node:fs";
+import { join, dirname, resolve } from "node:path";
 import { MEMORY_DIR } from "../memory.js";
-import { runMigrations } from "./migrations.js";
 import { getConfig, assertStorageMode, assertLocalMemoryReady } from "../config/config_manager.js";
-
-let dbInstance = null;
-let dbInitPromise = null;
+import { getPgDatabase, openEphemeralPgDatabase, closePgDatabase } from "./pg_database.js";
 
 export const STORAGE_DIR = join(MEMORY_DIR, "storage");
 export const BLOBS_DIR = join(STORAGE_DIR, "blobs");
 export const MODELS_DIR = join(STORAGE_DIR, "models");
+export const PGDATA_DIR = join(MEMORY_DIR, "pgdata");
 export const DB_PATH = join(STORAGE_DIR, "memory.sqlite");
 
-function sqliteBindings(args) {
-  // Node 22 can return an empty SQLite BLOB as a view with a null backing
-  // pointer. Rebinding that view becomes SQL NULL. A fresh empty Buffer keeps
-  // the BLOB type without changing real NULLs or copying nonempty vectors.
-  const scalar = value => ArrayBuffer.isView(value) && value.byteLength === 0 ? Buffer.alloc(0) : value;
-  return args.map(value => {
-    if (value && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, scalar(item)]));
-    }
-    return scalar(value);
-  });
-}
+function normalizeDbTarget(customPath) {
+  if (!customPath) return { kind: "default", target: null };
+  const raw = String(customPath).trim();
+  if (!raw) return { kind: "default", target: null };
+  if (raw === ":memory:") return { kind: "ephemeral", target: null };
+  if (/^(?:libsql|https?|wss?):/i.test(raw)) {
+    throw new Error("Working databases must be local; use cloud-snapshots for cloud storage.");
+  }
 
-class DatabaseWrapper {
-  constructor(localDb, mode) {
-    this.localDb = localDb;
-    this.mode = mode;
-    this.cloudClient = null;
-  }
-  async exec(sql) { return this.localDb.exec(sql); }
-  prepare(sql) {
-    const db = this;
-    return {
-      async run(...args) { return db.localDb.prepare(sql).run(...sqliteBindings(args)); },
-      async get(...args) { return db.localDb.prepare(sql).get(...sqliteBindings(args)); },
-      async all(...args) { return db.localDb.prepare(sql).all(...sqliteBindings(args)); },
-    };
-  }
-  close() {
-    this.localDb?.close();
-    this.localDb = null;
-  }
-}
+  const abs = resolve(raw);
+  const absDefault = resolve(DB_PATH);
+  const samePath = process.platform === "win32"
+    ? abs.toLowerCase() === absDefault.toLowerCase()
+    : abs === absDefault;
+  if (samePath) return { kind: "default", target: null };
 
-async function openDatabase(customPath, mode) {
-  const dbPath = customPath || DB_PATH;
-  if (/^(?:libsql|https?|wss?):/i.test(dbPath)) throw new Error("Working databases must be local; use cloud-snapshots for cloud storage.");
-  mkdirSync(dirname(dbPath), { recursive: true });
-  const localDb = new DatabaseSync(dbPath);
-  const db = new DatabaseWrapper(localDb, mode);
-  db.isDefault = !customPath;
-  try {
-    localDb.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-    await runMigrations(db);
-    return db;
-  } catch (error) { db.close(); throw error; }
+  if (/[\\/]storage[\\/]memory\.sqlite$/i.test(abs)) {
+    return { kind: "custom", target: dirname(dirname(abs)) };
+  }
+  return { kind: "custom", target: abs };
 }
 
 // Snapshot preparation/recovery must inspect a former cloud-only cache while
 // ordinary operations still report MIGRATION_REQUIRED.
 export async function getMigrationDatabase(customPath = DB_PATH) {
-  return openDatabase(customPath, "only-local");
+  const { kind, target } = normalizeDbTarget(customPath);
+  if (kind === "ephemeral") {
+    return openEphemeralPgDatabase({ mode: "only-local" });
+  }
+  return getPgDatabase(target, { mode: "only-local", skipReadyCheck: true });
 }
 
 export async function getDatabase(customPath = null, forceMode = null) {
   const config = getConfig();
   const mode = forceMode || config.mode;
   assertStorageMode(mode);
-  if (!customPath) assertLocalMemoryReady(config);
-  if (customPath) return openDatabase(customPath, mode);
-  if (dbInstance?.mode === mode) return dbInstance;
-  if (!dbInitPromise) {
-    dbInitPromise = openDatabase(null, mode).then(db => {
-      dbInstance?.close();
-      dbInstance = db;
-      return db;
-    }).finally(() => { dbInitPromise = null; });
+
+  const { kind, target } = normalizeDbTarget(customPath);
+  if (kind === "default") assertLocalMemoryReady(config);
+  if (kind === "ephemeral") {
+    return openEphemeralPgDatabase({ mode });
   }
-  return dbInitPromise;
+  return getPgDatabase(target, { mode, skipReadyCheck: kind !== "default" });
 }
 
 export function closeDatabase() {
-  dbInitPromise = null;
-  dbInstance?.close();
-  dbInstance = null;
+  return closePgDatabase();
 }

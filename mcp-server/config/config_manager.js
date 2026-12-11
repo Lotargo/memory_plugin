@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { MEMORY_DIR, ensureDirSync } from "../memory.js";
-import { atomicWrite } from "../storage/snapshot_lock.js";
+import { atomicWrite, restrictOwnerOnlyPermissions } from "../storage/snapshot_lock.js";
 import { assertWebPort, DEFAULT_WEB_PORT } from "../dashboard/options.js";
 
 const CONFIG_FILE = path.join(MEMORY_DIR, "config.json");
@@ -40,6 +40,24 @@ function normalizeLoadedConfig(parsed) {
   assertStorageMode(config.mode);
   assertWebPort(config.webPort);
   if (typeof config.webAutoStart !== 'boolean') throw new Error('webAutoStart must be boolean');
+  if (typeof config.postgresManageLocal !== 'boolean') throw new Error('postgresManageLocal must be boolean');
+  if (!Number.isInteger(config.postgresPort) || config.postgresPort < 0 || config.postgresPort > 65535) {
+    throw new Error('postgresPort must be an integer between 0 and 65535');
+  }
+  if (!Number.isInteger(config.postgresIdleTimeoutMinutes) || config.postgresIdleTimeoutMinutes < 0 || config.postgresIdleTimeoutMinutes > 1440) {
+    throw new Error('postgresIdleTimeoutMinutes must be an integer between 0 and 1440');
+  }
+  if (config.postgresUrl !== undefined && config.postgresUrl !== null) {
+    const rawPgUrl = String(config.postgresUrl).trim();
+    config.postgresUrl = rawPgUrl;
+    if (rawPgUrl) {
+      let parsed;
+      try { parsed = new URL(rawPgUrl); } catch { throw new Error('postgresUrl must be a valid postgres:// or postgresql:// URL'); }
+      if (!['postgres:', 'postgresql:'].includes(parsed.protocol) || !parsed.hostname) {
+        throw new Error('postgresUrl must use postgres:// or postgresql:// with a hostname');
+      }
+    }
+  }
   return Object.freeze(config);
 }
 
@@ -70,6 +88,10 @@ export const DEFAULT_CONFIG = {
   ingestAllowedPaths: [], // Extra directories ingest_document(type:"file") may read from
   ingestAllowAnyPath: false, // Escape hatch: allow reading ANY path from disk (unsafe)
   policyExpansion: true,    // Expand table_summary/code_signature policy chunks (boosts recall, slight MRR trade-off)
+  postgresUrl: "",          // Optional external PostgreSQL connection string (overrides managed local cluster)
+  postgresPort: 0,          // Managed local PostgreSQL port (0 = auto-select free loopback port)
+  postgresManageLocal: true, // Allow launching/managing local portable PostgreSQL when no external URL is set
+  postgresIdleTimeoutMinutes: 0, // Idle stop timeout for local PostgreSQL (0 = keep running)
 };
 
 let cachedConfig = null;
@@ -87,6 +109,7 @@ function loadConfigFromDisk() {
       console.warn("Failed to read config file, falling back to defaults:", err.message);
     }
     if (parsed) {
+      restrictOwnerOnlyPermissions(CONFIG_FILE);
       cachedConfig = normalizeLoadedConfig(parsed);
       cachedMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs;
       return cachedConfig;
@@ -94,7 +117,18 @@ function loadConfigFromDisk() {
   }
 
   cachedConfig = Object.freeze({ ...DEFAULT_CONFIG });
-  saveConfig(cachedConfig);
+  try {
+    saveConfig(cachedConfig);
+  } catch (err) {
+    // Another concurrent client may have created config.json simultaneously on Windows.
+    if (fs.existsSync(CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
+      cachedConfig = normalizeLoadedConfig(parsed);
+      cachedMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs;
+      return cachedConfig;
+    }
+    throw err;
+  }
   return cachedConfig;
 }
 
@@ -110,11 +144,27 @@ export function getConfig() {
   return loadConfigFromDisk();
 }
 
+export function readConfig() {
+  let contents;
+  try {
+    contents = fs.readFileSync(CONFIG_FILE, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return Object.freeze({ ...DEFAULT_CONFIG });
+    throw error;
+  }
+  return normalizeLoadedConfig(JSON.parse(contents));
+}
+
 export function saveConfig(newConfig) {
   assertStorageMode(newConfig.mode ?? DEFAULT_CONFIG.mode);
   ensureDirSync();
   const next = normalizeLoadedConfig(newConfig);
-  atomicWrite(CONFIG_FILE, JSON.stringify(next, null, 2));
+  atomicWrite(CONFIG_FILE, JSON.stringify(next, null, 2), {
+    mode: 0o600,
+    renameRetries: 10,
+    strictPermissions: Boolean(next.postgresUrl),
+  });
+  restrictOwnerOnlyPermissions(CONFIG_FILE, { strict: Boolean(next.postgresUrl) });
   cachedMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs;
   cachedConfig = next;
   return cachedConfig;

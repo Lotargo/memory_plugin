@@ -1,3 +1,4 @@
+import { safeJsonStringify } from '../../db/pg_database.js';
 import { manageKnowledgeLinks, migrateKnowledge } from '../../services/knowledge_links_service.js';
 export const KNOWLEDGE_LINKS_DESCRIPTION = 'Manage one local Notebook/source link by stable factRef and linkId. list and migration-status are read-only; preview gives a token bound to payload, Notebook and source versions; apply requires that exact token. migrate explicitly creates a full ZIP backup, assigns missing fact IDs and reports ambiguous legacy links as needs_review. Structural graph edges are never edited. No cloud/model calls.';
 export const KNOWLEDGE_LINKS_FIELDS = {
@@ -19,9 +20,9 @@ export async function knowledgeLinksRequest(input) {
   return manageKnowledgeLinks({ ...input, fields });
 }
 export async function knowledgeLinksTool(input) {
-  try { return { content: [{ type: 'text', text: JSON.stringify(await knowledgeLinksRequest(input), null, 2) }] }; }
+  try { return { content: [{ type: 'text', text: safeJsonStringify(await knowledgeLinksRequest(input), 2) }] }; }
   catch (error) {
     const known = ['INVALID', 'NOT_FOUND', 'CONFLICT', 'UNSUPPORTED', 'BUSY', 'MIGRATION_REQUIRED', 'RECOVERY_REQUIRED'].includes(error.code);
-    return { isError: true, content: [{ type: 'text', text: JSON.stringify({ code: known ? error.code : 'STORAGE_UNAVAILABLE', error: known ? error.message : 'Local knowledge storage is unavailable.' }) }] };
+    return { isError: true, content: [{ type: 'text', text: safeJsonStringify({ code: known ? error.code : 'STORAGE_UNAVAILABLE', error: known ? error.message : 'Local knowledge storage is unavailable.' }) }] };
   }
 }

@@ -1,6 +1,6 @@
 // Presentation filters use engine-provided kind/reasons; they do not determine
 // whether a directive is active or change Notebook storage semantics.
-export const historicalRecord = record => record.reasons.some(reason => ['expired', 'superseded'].includes(reason));
+export const historicalRecord = record => record.reasons.some(reason => ['expired', 'superseded', 'retracted'].includes(reason));
 
 export function filterNotebookRecords(records, { view = 'notebook', status = 'active', kind = 'all', tags = '', since = '', until = '', query = '' } = {}) {
   const terms = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);

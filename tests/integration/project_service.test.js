@@ -21,7 +21,7 @@ const source='git:example.test/team/a', target='git:example.test/team/b', other=
 const line=(title,body,id,meta='kind:fact')=>`- [2026-10-04 10:00] **${title}** — ${body} <!-- id:${id}, ${meta} -->`;
 async function apply(input){const p=await projectRequest({...input,action:'preview'});assert.equal(p.canApply,true,JSON.stringify(p.conflicts));return projectRequest({...input,action:'apply',previewToken:p.previewToken,confirm:true});}
 try {
-  const db=await getDatabase(),sql=db.localDb;
+  const db=await getDatabase(),sql=db;
   globalThis.fetch=async()=>{network++;throw new Error('Network forbidden');};
   for(const key of [source,target,other])await upsertIdentity(db,{key,name:key.slice(-1),primaryRemote:key.slice(4)});
   await memory.writeMemory(source,[line('Source','source directive','same','kind:directive, keep:1, ttl:90d, tags:arch')]);
@@ -30,7 +30,7 @@ try {
   const unaffected=fs.readFileSync(memory.storeFilePath(other),'utf8');
   await registerAlias(db,{alias:'path:'+memory.canonicalPath(join(root,'missing-checkout')),identityKey:source,kind:'path'});
   const doc=await ingestDocument({content:'# Shared\n\nsource evidence',type:'text',title:'Shared',path:'project-test-shared',projectScope:source,generateEmbeddings:false});
-  sql.prepare('INSERT INTO document_scopes(doc_id,scope_key,created_at) VALUES(?,?,?)').run(doc.docId,other,Date.now());
+  await sql.run('INSERT INTO document_scopes(doc_id,scope_key,created_at) VALUES($1,$2,$3)', [doc.docId,other,Date.now()]);
   await migrateKnowledge();
   const linkInput={scopeKey:source,operation:'create',fields:{factRef:'id:same',docId:doc.docId,relationType:'SUPPORTS'}};
   const lp=await manageKnowledgeLinks({...linkInput,action:'preview'});
@@ -38,7 +38,7 @@ try {
   let p=await projectRequest({action:'preview',operation:'relink',sourceKey:source,targetKey:target});
   assert.equal(p.counts.assignedIds,1);assert.equal(p.counts.links,1);assert.equal(p.counts.documents,1);
   assert.equal(fs.readFileSync(memory.storeFilePath(other),'utf8'),unaffected);
-  assert.equal(sql.prepare('SELECT identity_key FROM project_aliases').get().identity_key,source,'preview does not mutate');
+  assert.equal((await sql.get('SELECT identity_key FROM project_aliases')).identity_key,source,'preview does not mutate');
   await assert.rejects(projectRequest({action:'apply',operation:'relink',sourceKey:source,targetKey:target,previewToken:p.previewToken}),{code:'CONFIRMATION'});
   await memory.writeMemory(target,[line('Target','target fact','same'),line('Concurrent','new body','concurrent')]);
   await assert.rejects(projectRequest({action:'apply',operation:'relink',sourceKey:source,targetKey:target,previewToken:p.previewToken,confirm:true}),{code:'CONFLICT'});
@@ -50,25 +50,25 @@ try {
   assert.ok((await checkpoints.load(moved.backupId,'local')).payload.notebooks.some(n=>n.file===memory.memoryFileName(source)));
   const entries=await memory.readMemory(target),directive=entries.find(line=>line.includes('source directive'));
   assert.notEqual(factMeta(directive).id,'same');assert.equal(factMeta(directive).kind,'directive');assert.equal(factMeta(directive).keep,'1');assert.equal(factMeta(directive).ttl,'90d');
-  assert.equal(sql.prepare('SELECT fact_key,fact_id FROM knowledge_links WHERE id=?').get(link.linkId).fact_id,factMeta(directive).id);
-  assert.deepEqual(sql.prepare('SELECT scope_key FROM document_scopes WHERE doc_id=? ORDER BY scope_key').all(doc.docId).map(s=>s.scope_key),[target,other]);
-  assert.equal(sql.prepare('SELECT identity_key FROM project_aliases').get().identity_key,target);
+  assert.equal((await sql.get('SELECT fact_key,fact_id FROM knowledge_links WHERE id = $1', [link.linkId])).fact_id,factMeta(directive).id);
+  assert.deepEqual((await sql.all('SELECT scope_key FROM document_scopes WHERE doc_id = $1 ORDER BY scope_key', [doc.docId])).map(s=>s.scope_key),[target,other]);
+  assert.equal((await sql.get('SELECT identity_key FROM project_aliases')).identity_key,target);
   assert.equal(fs.readFileSync(memory.storeFilePath(other),'utf8'),unaffected);
   assert.match(await recallFacts({scope:'project',project:target}),/source directive/);
   const graph=await inspectKnowledge({action:'graph',scopeKey:target,docId:doc.docId});
   assert.ok(graph.nodes.some(n=>n.type==='fact'&&n.target.scopeKey===target));
   const aliasPath=join(root,'missing-checkout');
   await apply({operation:'unlink',directory:aliasPath,sourceKey:target});
-  assert.equal(sql.prepare('SELECT count(*) AS n FROM project_aliases').get().n,0);
-  assert.equal((await memory.readMemory(target)).length,3);assert.ok(sql.prepare('SELECT * FROM project_identities WHERE key=?').get(target));
+  assert.equal((await sql.get('SELECT count(*) AS n FROM project_aliases')).n,0);
+  assert.equal((await memory.readMemory(target)).length,3);assert.ok(await sql.get('SELECT * FROM project_identities WHERE key = $1', [target]));
   await assert.rejects(executeProjectOperation('unlink',{directory:aliasPath,purge:true}),{code:'INVALID'});
 
   const repo=join(root,'actual-git');fs.mkdirSync(repo);execFileSync('git',['init',repo],{stdio:'pipe'});execFileSync('git',['-C',repo,'remote','add','origin','https://example.test/team/new.git']);
   const noGit=join(root,'no-git');fs.mkdirSync(noGit);
   await assert.rejects(projectRequest({action:'preview',operation:'link',directory:noGit,remote:'https://example.test/outside.git'}),{code:'INVALID'});
   await assert.rejects(projectRequest({action:'preview',operation:'link',directory:repo,remote:'https://example.test/other.git'}),{code:'CONFLICT'});
-  const before=sql.prepare('SELECT count(*) AS n FROM project_identities').get().n;
-  const inspected=await projectRequest({action:'inspect',directory:repo});assert.equal(inspected.registered,false);assert.equal(sql.prepare('SELECT count(*) AS n FROM project_identities').get().n,before);
+  const before=(await sql.get('SELECT count(*) AS n FROM project_identities')).n;
+  const inspected=await projectRequest({action:'inspect',directory:repo});assert.equal(inspected.registered,false);assert.equal((await sql.get('SELECT count(*) AS n FROM project_identities')).n,before);
   const linked=await executeProjectOperation('link',{directory:repo});assert.equal(linked.key,'git:example.test/team/new');
   // A changed Git remote invalidates a preview even with a warm identity cache.
   p=await projectRequest({action:'preview',operation:'link',directory:repo});
@@ -78,7 +78,7 @@ try {
   await apply({operation:'unlink',directory:repo});
   assert.equal((await projectRequest({action:'inspect',directory:repo})).identity.key,linked.key,'unlink retains Git detection');
   await executeProjectOperation('unlink',{directory:repo,purge:true});
-  assert.equal(sql.prepare('SELECT * FROM project_identities WHERE key=?').get(linked.key),undefined,'explicit legacy purge removes registry only');
+  assert.equal(await sql.get('SELECT * FROM project_identities WHERE key = $1', [linked.key]),undefined,'explicit legacy purge removes registry only');
   assert.equal((await projectRequest({action:'inspect',directory:repo})).identity.key,linked.key);
 
   const legacy='old-store';fs.writeFileSync(join(memory.MEMORY_DIR,legacy+'.md'),'# Legacy\n'+line('Old','legacy body','same')+'\n');
@@ -100,7 +100,7 @@ try {
   // Full merge publication survives process exit after SQL and before files.
   const recovery='recovery-store';await memory.writeMemory(recovery,[line('Recover','survives process exit','recover')]);
   p=await projectRequest({action:'preview',operation:'migrate',sourceKey:recovery,targetKey:target});
-  closeDatabase();
+  await closeDatabase();
   const serviceUrl=new URL('../../mcp-server/services/project_service.js',import.meta.url).href;
   const child=spawnSync(process.execPath,['--input-type=module','-e',`const {projectRequest}=await import(${JSON.stringify(serviceUrl)});await projectRequest(${JSON.stringify({action:'apply',operation:'migrate',sourceKey:recovery,targetKey:target,previewToken:p.previewToken,confirm:true})},{afterCommit(){process.exit(73)}});`],{env:process.env,encoding:'utf8'});
   assert.equal(child.status,73,child.stderr);assert.ok(fs.existsSync(join(memory.MEMORY_DIR,'.knowledge-journal.json')));
@@ -126,4 +126,4 @@ try {
   const unknown=await fetch(app.origin+'/api/projects',{method:'POST',headers:{...auth,'Content-Type':'application/json',Origin:app.origin},body:JSON.stringify({action:'preview',operation:'unlink',directory:aliasPath,unexpected:true})});assert.equal(unknown.status,400);
   assert.equal(network,0);assert.equal((await getDatabase()).cloudClient,null);
   console.log('PASS project administration: explicit Git identity, no checkout, preview/confirmation, conflicts, ID remap, scoped links/graph, backup, process-exit recovery, zero network, CLI/MCP/OpenCode/HTTP.');
-} finally {globalThis.fetch=nativeFetch;if(app)await app.close();closeDatabase();fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}
+} finally {globalThis.fetch=nativeFetch;if(app)await app.close();await closeDatabase();if(!process.env.MEMORY_PG_TEST_URL){const {stopPgRuntime}=await import('../../mcp-server/db/pg_runtime.js');await stopPgRuntime({memoryDir:process.env.MEMORY_DIR}).catch(()=>{});}fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}

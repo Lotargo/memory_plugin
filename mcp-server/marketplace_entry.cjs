@@ -23,16 +23,19 @@ const { pathToFileURL } = require('node:url');
     }
     const payload = JSON.parse(input || '{}');
     const cwd = resolve(payload.cwd || process.cwd());
-    // No persistent instruction files, storage writes, cloud access or recall
-    // from this hook. The agent performs one full recall through its MCP tools.
+    // Read-only SessionStart injection from local Notebook files and optional
+    // already-running Postgres identity status (never mutates storage or starts Postgres).
     const status = await integration.integrationStatus(receipt.client, { cwd });
     if (status.direct || status.foreignDirect || status.projectDirect) throw new Error('Direct memory-agent is still registered; migrate the integration before loading plugin instructions.');
-    const { PROMPT_BLOCK } = await import(pathToFileURL(join(runtime, 'mcp-server', 'prompt_manager.js')));
-    const context = PROMPT_BLOCK.replace('from `memory-agent`', 'from the MCP server supplied by the memory plugin')
-      + '\nUse the memory plugin tools by their names as exposed by this client. Do not assume the standalone MCP namespace.\n'
-      + `Current workspace directory: ${JSON.stringify(cwd)}. Pass this directory explicitly to project-scoped memory tools; do not use the installed plugin or runtime directory.\n`
-      + 'If the startup recall has already been done in this conversation, do not repeat initialization merely because this hook ran on resume.\n';
-    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } }) + '\n');
+    const { buildSessionStartContext, formatHookOutput } = await import(pathToFileURL(join(runtime, 'mcp-server', 'context', 'session_hook.js')));
+    const memoryContext = await buildSessionStartContext({
+      cwd,
+      client: receipt.client,
+      toolNamespace: 'memory',
+    });
+    const context = memoryContext
+      + '\n\nIf this <MEMORY> block is already present in the conversation, do not repeat initialization merely because this hook ran on resume.\n';
+    process.stdout.write(JSON.stringify(formatHookOutput({ client: receipt.client, context })) + '\n');
   } else if (action === 'mcp') {
     await integration.assertPluginLaunchAllowed(receipt.client);
     const boot = join(runtime, 'mcp-server', 'boot.js');

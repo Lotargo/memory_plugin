@@ -27,14 +27,14 @@ try {
   await writeMemory('global',['- [2026-10-05 00:00] Real fixture fact <!-- id:real, kind:fact -->']);
   const live = await ingestDocument({ path:'live.md', content:'Referenced live source', generateEmbeddings:false });
   await ingestDocument({ path:'shared.md', content:'Referenced live source', projectScope:'project-fixture', generateEmbeddings:false });
-  await migrateKnowledge(); const db=await getDatabase();
-  const state=()=>stateHash(captureLocal(db,MEMORY_DIR,BLOBS_DIR,getConfig()));
-  const before=state(), config=fs.readFileSync(join(MEMORY_DIR,'config.json'));
-  const diagnostic = await diagnosticsRequest({ action:'run', operation:'graph-check' });
-  assert.equal(diagnostic.status,'passed'); assert.equal(diagnostic.checks.length,5);
-  assert.equal(diagnostic.workingMemoryTouched,false); assert.equal(diagnostic.temporaryCleanup,'completed');
-  assert.equal(diagnostic.modelsLoaded,false); assert.equal(diagnostic.cloudCalled,false);
-  assert.equal(state(),before); assert.deepEqual(fs.readFileSync(join(MEMORY_DIR,'config.json')),config);
+  await migrateKnowledge(); const db = await getDatabase();
+  const state = async () => stateHash(await captureLocal(db, MEMORY_DIR, BLOBS_DIR, getConfig()));
+  const before = await state(), config = fs.readFileSync(join(MEMORY_DIR, 'config.json'));
+  const diagnostic = await diagnosticsRequest({ action: 'run', operation: 'graph-check' });
+  assert.equal(diagnostic.status, 'passed'); assert.equal(diagnostic.checks.length, 5);
+  assert.equal(diagnostic.workingMemoryTouched, false); assert.equal(diagnostic.temporaryCleanup, 'completed');
+  assert.equal(diagnostic.modelsLoaded, false); assert.equal(diagnostic.cloudCalled, false);
+  assert.equal(await state(), before); assert.deepEqual(fs.readFileSync(join(MEMORY_DIR, 'config.json')), config);
   for(const input of [{action:'__proto__'},{action:'run',operation:'shell'},{action:'run',operation:'graph-check',path:root},
     {action:'preview',operation:'cleanup-blobs',backupId:'../wrong'}, {action:'status',confirm:true},
     {action:'preview',operation:'restore-blobs'}, {action:'apply',operation:'cleanup-blobs',confirm:'yes'}]) await fail(()=>diagnosticsRequest(input),'INVALID');
@@ -52,12 +52,12 @@ try {
   fs.unlinkSync(a.path);await saveBlob('Unused A');
   const fresh=await view(), cleanup=await save(fresh);
   assert.equal(cleanup.status,'partial');assert.equal(cleanup.phase,'completed');assert.equal(cleanup.completed,3);
-  assert.equal(state(),before);assert.ok(fs.existsSync(getBlobPath(live.blobHash)));assert.ok(fs.existsSync(corruptFile));
+  assert.equal(await state(),before);assert.ok(fs.existsSync(getBlobPath(live.blobHash)));assert.ok(fs.existsSync(corruptFile));
   assert.ok(fs.existsSync(join(BLOBS_DIR,'foreign.txt')));assert.ok(fs.existsSync(cleanup.backup));
   assert.equal((await diagnosticsRequest({action:'receipt',operationId:cleanup.operationId})).completed,3);
   assert.equal((await view()).changed,0);assert.equal((await save(await view())).status,'unchanged');
   const restore=await view('restore-blobs',cleanup.operationId), restored=await save(restore);
-  assert.equal(restored.status,'saved');assert.equal(restored.completed,3);assert.ok(fs.existsSync(a.path));assert.equal(state(),before);
+  assert.equal(restored.status,'saved');assert.equal(restored.completed,3);assert.ok(fs.existsSync(a.path));assert.equal(await state(),before);
   // A changed backup and a changed existing CAS target are refused, never overwritten.
   const zip=fs.readFileSync(cleanup.backup);fs.appendFileSync(cleanup.backup,'tamper');await fail(()=>view('restore-blobs',cleanup.operationId),'RECOVERY_REQUIRED');fs.writeFileSync(cleanup.backup,zip);
   fs.appendFileSync(a.path,'foreign');await fail(()=>view('restore-blobs',cleanup.operationId),'CONFLICT');fs.unlinkSync(a.path);await saveBlob('Unused A');
@@ -116,7 +116,7 @@ try {
   assert.equal((await fetch(`${origin}/diagnostics.js`)).status,200);
   console.log('PASS isolated diagnostics, exact cleanup/restore, CAS, backups, guarded revival, process-exit recovery, symlinks, CLI/TUI/HTTP');
 } finally {
-  if(app)await app.close();closeDatabase();process.chdir(cwd);
+  if(app)await app.close();await closeDatabase();process.chdir(cwd);
   if(dirname(resolve(root))!==resolve(tmpdir())||!root.startsWith(join(tmpdir(),'memory-diagnostics-test-')))throw new Error('Unsafe fixture cleanup target');
   fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
 }

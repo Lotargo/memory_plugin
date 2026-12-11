@@ -71,7 +71,8 @@ async function inspect(connection) {
   const origin = `http://127.0.0.1:${connection.port}`;
   try {
     const response = await fetch(origin + '/api/runtime', {
-      headers: { Authorization: `Bearer ${connection.token}`, Connection: 'close' }, signal: AbortSignal.timeout(1000)
+      // The first loopback request can take over one second during startup on Windows.
+      headers: { Authorization: `Bearer ${connection.token}`, Connection: 'close' }, signal: AbortSignal.timeout(2500)
     });
     if (!response.ok) throw new Error('Port is occupied by a different server');
     const runtime = await response.json();
